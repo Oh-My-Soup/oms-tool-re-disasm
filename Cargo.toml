@@ -1,0 +1,23 @@
+[package]
+name = "oms-tool-re-disasm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "MIT OR Apache-2.0"
+description = "Reverse-engineering binary analyzer & headless disassembler tool (`native-binary`, `ida`, `ghidra`, `binaryninja`) with SQL analysis interface and Protobuf stdio RPC server for OMS v2 (RFC-0001 v5 Phase 3)"
+
+[dependencies]
+async-trait = "0.1"
+hex = "0.4"
+oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
+oms-wire = { path = "../oms-contracts/crates/oms-wire" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+semver = "1"
+tempfile = "3"

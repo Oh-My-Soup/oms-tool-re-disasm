@@ -1,0 +1,1232 @@
+//! Integration and security tests for `oms-tool-re-disasm`
+//! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, R13, B5, Phase 3).
+
+#![forbid(unsafe_code)]
+
+use async_trait::async_trait;
+use oms_contracts::{
+    ApprovalSeverity, BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock, ContractSlot,
+    LogicalCallId, ModuleId, ModuleManifest, ModuleTransport, MountMode, NetworkProtocol,
+    PublisherId, RedirectPolicy, ResourceHandleId, SchedulingClass, SessionId, SpeculationClass,
+    ToolInvocation, TrustClass, TurnId,
+};
+use oms_sdk::{
+    default_handshake_info, CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse,
+    HostFsReadRequest, HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool,
+    ToolExecutionContext,
+};
+use oms_tool_re_disasm::{
+    analyze_disasm_action, module_manifest_toml, DisasmAction, DisasmInput, DisasmTool,
+    DisasmToolConfig, ExternalDisasmBridge, MockExternalBridgeTransport,
+    DISASM_SCRIPT_EXEC_HANDLE, DISASM_TOOL_ID, IDA_WORKER_HANDLE, MODULE_ID,
+};
+use oms_wire::{WireDeadlines, WireLimits};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+struct NoopHostProxy;
+
+#[async_trait]
+impl HostCapProxy for NoopHostProxy {
+    async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        Err(SdkError::CapabilityDenied("unused in disasm test".into()))
+    }
+
+    async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        Err(SdkError::CapabilityDenied("unused in disasm test".into()))
+    }
+}
+
+fn make_invocation_with_caps(
+    call_id: u64,
+    args: serde_json::Value,
+    caps: Vec<CapabilitySpec>,
+) -> ToolInvocation {
+    ToolInvocation {
+        logical_call_id: LogicalCallId::new(call_id),
+        tool_id: DISASM_TOOL_ID.to_owned(),
+        arguments_json: args,
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities: caps,
+    }
+}
+
+fn make_invocation(call_id: u64, args: serde_json::Value) -> ToolInvocation {
+    make_invocation_with_caps(call_id, args, Vec::new())
+}
+
+fn make_ctx(call_id: u64) -> ToolExecutionContext {
+    ToolExecutionContext {
+        host_caps: Arc::new(NoopHostProxy),
+        progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
+        cancel: CancelSignal::never(),
+    }
+}
+
+fn script_exec_cap() -> CapabilitySpec {
+    CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: vec![
+            ResourceHandleId::new(DISASM_SCRIPT_EXEC_HANDLE).expect("valid handle"),
+        ],
+        allow_network: false,
+    }
+}
+
+// ============================================================================
+// Synthetic Binary Builders (Zero Unsafe, Byte-Exact ELF64 / PE32+ / Mach-O 64)
+// ============================================================================
+
+/// Build a valid minimal ELF64 x86_64 binary containing:
+/// - `.text` at `0x401000`:
+///   - `main` (`0x401000`, size 13): `push rbp; mov rbp, rsp; call 0x401010; xor eax, eax; pop rbp; ret`
+///   - 3-byte `nop` alignment (`0x40100d..0x401010`)
+///   - `helper` (`0x401010`, size 6): `push rbp; mov rbp, rsp; pop rbp; ret`
+/// - `.rodata` at `0x402000`: `"OMS_DISASM_MAGIC_BANNER\0helper_diagnostic_ok\0"`
+/// - `.symtab` + `.strtab` + `.shstrtab` with `STT_FUNC` symbols `main` and `helper`.
+fn build_synthetic_elf64_x86_64() -> Vec<u8> {
+    let mut text_code: Vec<u8> = Vec::new();
+    // main @ 0x401000:
+    text_code.push(0x55); // 0x401000: push rbp
+    text_code.extend_from_slice(&[0x48, 0x89, 0xe5]); // 0x401001: mov rbp, rsp
+    text_code.extend_from_slice(&[0xe8, 0x07, 0x00, 0x00, 0x00]); // 0x401004: call 0x401010 (next=0x401009 + 7)
+    text_code.extend_from_slice(&[0x31, 0xc0]); // 0x401009: xor eax, eax
+    text_code.push(0x5d); // 0x40100b: pop rbp
+    text_code.push(0xc3); // 0x40100c: ret  (13 bytes)
+    // padding @ 0x40100d..0x401010:
+    text_code.extend_from_slice(&[0x90, 0x90, 0x90]);
+    // helper @ 0x401010:
+    text_code.push(0x55); // push rbp
+    text_code.extend_from_slice(&[0x48, 0x89, 0xe5]); // mov rbp, rsp
+    text_code.push(0x5d); // pop rbp
+    text_code.push(0xc3); // ret (6 bytes)
+
+    let rodata = b"OMS_DISASM_MAGIC_BANNER\0helper_diagnostic_ok\0".to_vec();
+
+    // .strtab: "\0main\0helper\0"
+    let strtab = b"\0main\0helper\0".to_vec();
+    let main_str_off: u32 = 1;
+    let helper_str_off: u32 = 6;
+
+    // .symtab: 3 entries * 24 bytes (NULL, main, helper)
+    let mut symtab = vec![0u8; 24]; // entry 0: STN_UNDEF
+    // entry 1: main (STB_GLOBAL=1, STT_FUNC=2 -> st_info = 0x12, st_shndx = 1 (.text))
+    symtab.extend_from_slice(&main_str_off.to_le_bytes());
+    symtab.push(0x12);
+    symtab.push(0);
+    symtab.extend_from_slice(&1u16.to_le_bytes());
+    symtab.extend_from_slice(&0x401000u64.to_le_bytes());
+    symtab.extend_from_slice(&13u64.to_le_bytes());
+    // entry 2: helper (STB_LOCAL=0, STT_FUNC=2 -> st_info = 0x02, st_shndx = 1 (.text))
+    symtab.extend_from_slice(&helper_str_off.to_le_bytes());
+    symtab.push(0x02);
+    symtab.push(0);
+    symtab.extend_from_slice(&1u16.to_le_bytes());
+    symtab.extend_from_slice(&0x401010u64.to_le_bytes());
+    symtab.extend_from_slice(&6u64.to_le_bytes());
+
+    // .shstrtab: "\0.text\0.rodata\0.symtab\0.strtab\0.shstrtab\0"
+    let shstrtab = b"\0.text\0.rodata\0.symtab\0.strtab\0.shstrtab\0".to_vec();
+    let sh_name_text: u32 = 1;
+    let sh_name_rodata: u32 = 7;
+    let sh_name_symtab: u32 = 15;
+    let sh_name_strtab: u32 = 23;
+    let sh_name_shstrtab: u32 = 31;
+
+    // File layout:
+    // 0x000..0x040: ELF64 header (64B)
+    // 0x040..0x078: 1 Program Header PT_LOAD (56B)
+    // 0x080..     : .text
+    // aligned     : .rodata
+    // aligned     : .symtab
+    // aligned     : .strtab
+    // aligned     : .shstrtab
+    // aligned     : Section Header Table (6 * 64B = 384B)
+    let mut img = vec![0u8; 0x80];
+    let text_off = img.len();
+    img.extend_from_slice(&text_code);
+    while img.len() % 16 != 0 {
+        img.push(0);
+    }
+
+    let rodata_off = img.len();
+    img.extend_from_slice(&rodata);
+    while img.len() % 8 != 0 {
+        img.push(0);
+    }
+
+    let symtab_off = img.len();
+    img.extend_from_slice(&symtab);
+
+    let strtab_off = img.len();
+    img.extend_from_slice(&strtab);
+
+    let shstrtab_off = img.len();
+    img.extend_from_slice(&shstrtab);
+    while img.len() % 8 != 0 {
+        img.push(0);
+    }
+
+    let shoff = img.len();
+
+    let push_shdr = |buf: &mut Vec<u8>,
+                     name: u32,
+                     sh_type: u32,
+                     flags: u64,
+                     addr: u64,
+                     offset: u64,
+                     size: u64,
+                     link: u32,
+                     info: u32,
+                     align: u64,
+                     entsize: u64| {
+        buf.extend_from_slice(&name.to_le_bytes());
+        buf.extend_from_slice(&sh_type.to_le_bytes());
+        buf.extend_from_slice(&flags.to_le_bytes());
+        buf.extend_from_slice(&addr.to_le_bytes());
+        buf.extend_from_slice(&offset.to_le_bytes());
+        buf.extend_from_slice(&size.to_le_bytes());
+        buf.extend_from_slice(&link.to_le_bytes());
+        buf.extend_from_slice(&info.to_le_bytes());
+        buf.extend_from_slice(&align.to_le_bytes());
+        buf.extend_from_slice(&entsize.to_le_bytes());
+    };
+
+    // [0] SHT_NULL
+    push_shdr(&mut img, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    // [1] .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR = 0x6)
+    push_shdr(
+        &mut img,
+        sh_name_text,
+        1,
+        0x6,
+        0x401000,
+        text_off as u64,
+        text_code.len() as u64,
+        0,
+        0,
+        16,
+        0,
+    );
+    // [2] .rodata (SHT_PROGBITS=1, SHF_ALLOC = 0x2)
+    push_shdr(
+        &mut img,
+        sh_name_rodata,
+        1,
+        0x2,
+        0x402000,
+        rodata_off as u64,
+        rodata.len() as u64,
+        0,
+        0,
+        8,
+        0,
+    );
+    // [3] .symtab (SHT_SYMTAB=2, sh_link=4 (.strtab), entsize=24)
+    push_shdr(
+        &mut img,
+        sh_name_symtab,
+        2,
+        0,
+        0,
+        symtab_off as u64,
+        symtab.len() as u64,
+        4,
+        2,
+        8,
+        24,
+    );
+    // [4] .strtab (SHT_STRTAB=3)
+    push_shdr(
+        &mut img,
+        sh_name_strtab,
+        3,
+        0,
+        0,
+        strtab_off as u64,
+        strtab.len() as u64,
+        0,
+        0,
+        1,
+        0,
+    );
+    // [5] .shstrtab (SHT_STRTAB=3)
+    push_shdr(
+        &mut img,
+        sh_name_shstrtab,
+        3,
+        0,
+        0,
+        shstrtab_off as u64,
+        shstrtab.len() as u64,
+        0,
+        0,
+        1,
+        0,
+    );
+
+    // Populate ELF64 header at 0x00..0x40
+    img[0..4].copy_from_slice(b"\x7fELF");
+    img[4] = 2; // ELFCLASS64
+    img[5] = 1; // ELFDATA2LSB
+    img[6] = 1; // EV_CURRENT
+    img[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    img[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    img[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    img[24..32].copy_from_slice(&0x401000u64.to_le_bytes()); // e_entry
+    img[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    img[40..48].copy_from_slice(&(shoff as u64).to_le_bytes()); // e_shoff
+    img[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    img[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    img[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+    img[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    img[60..62].copy_from_slice(&6u16.to_le_bytes()); // e_shnum
+    img[62..64].copy_from_slice(&5u16.to_le_bytes()); // e_shstrndx
+
+    // Populate PT_LOAD at 0x40..0x78
+    img[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    img[68..72].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+    img[72..80].copy_from_slice(&(text_off as u64).to_le_bytes()); // p_offset
+    img[80..88].copy_from_slice(&0x401000u64.to_le_bytes()); // p_vaddr
+    img[88..96].copy_from_slice(&0x401000u64.to_le_bytes()); // p_paddr
+    img[96..104].copy_from_slice(&(text_code.len() as u64).to_le_bytes()); // p_filesz
+    img[104..112].copy_from_slice(&(text_code.len() as u64).to_le_bytes()); // p_memsz
+    img[112..120].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
+
+    img
+}
+
+/// Build a valid minimal PE32+ x86_64 image (`MZ` + `PE\0\0` + `.text` + `.rdata`).
+fn build_synthetic_pe32_plus() -> Vec<u8> {
+    let mut pe = vec![0u8; 0x300];
+    pe[0..2].copy_from_slice(b"MZ");
+    pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes()); // e_lfanew = 0x80
+    pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+    // COFF File Header at 0x84 (20 bytes)
+    pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes()); // IMAGE_FILE_MACHINE_AMD64
+    pe[0x86..0x88].copy_from_slice(&2u16.to_le_bytes()); // NumberOfSections = 2
+    pe[0x94..0x96].copy_from_slice(&0x70u16.to_le_bytes()); // SizeOfOptionalHeader = 0x70
+    pe[0x96..0x98].copy_from_slice(&0x0022u16.to_le_bytes()); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    // Optional Header (PE32+) at 0x98..0x108
+    let opt = 0x98;
+    pe[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes()); // PE32+
+    pe[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // AddressOfEntryPoint
+    pe[opt + 24..opt + 32].copy_from_slice(&0x140000000u64.to_le_bytes()); // ImageBase
+
+    // Section Table at 0x108 (2 * 40 bytes)
+    let s1 = 0x108;
+    pe[s1..s1 + 5].copy_from_slice(b".text");
+    pe[s1 + 8..s1 + 12].copy_from_slice(&6u32.to_le_bytes()); // VirtualSize
+    pe[s1 + 12..s1 + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+    pe[s1 + 16..s1 + 20].copy_from_slice(&6u32.to_le_bytes()); // SizeOfRawData
+    pe[s1 + 20..s1 + 24].copy_from_slice(&0x200u32.to_le_bytes()); // PointerToRawData
+    pe[s1 + 36..s1 + 40].copy_from_slice(&0x60000020u32.to_le_bytes()); // CODE | EXECUTE | READ
+
+    let s2 = 0x130;
+    pe[s2..s2 + 6].copy_from_slice(b".rdata");
+    pe[s2 + 8..s2 + 12].copy_from_slice(&20u32.to_le_bytes());
+    pe[s2 + 12..s2 + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+    pe[s2 + 16..s2 + 20].copy_from_slice(&20u32.to_le_bytes());
+    pe[s2 + 20..s2 + 24].copy_from_slice(&0x220u32.to_le_bytes());
+    pe[s2 + 36..s2 + 40].copy_from_slice(&0x40000040u32.to_le_bytes()); // INITIALIZED_DATA | READ
+
+    // Raw .text at 0x200: push rbp; mov rbp, rsp; pop rbp; ret
+    pe[0x200..0x206].copy_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3]);
+    // Raw .rdata at 0x220
+    pe[0x220..0x233].copy_from_slice(b"PE32PLUS_READY_OK!\0");
+    pe
+}
+
+/// Build a valid minimal Mach-O 64 x86_64 image (`0xfeedfacf` + `LC_SEGMENT_64` + `LC_MAIN`).
+fn build_synthetic_macho64() -> Vec<u8> {
+    let mut mo = vec![0u8; 0x300];
+    // mach_header_64 (32 bytes)
+    mo[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+    mo[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes()); // CPU_TYPE_X86_64
+    mo[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+    mo[16..20].copy_from_slice(&2u32.to_le_bytes()); // ncmds = 2 (LC_SEGMENT_64 + LC_MAIN)
+    mo[20..24].copy_from_slice(&(232u32 + 24u32).to_le_bytes()); // sizeofcmds (72 + 2*80 + 24 = 256)
+
+    // LC_SEGMENT_64 at offset 32 (72 + 2*80 = 232 bytes)
+    let lc = 32;
+    mo[lc..lc + 4].copy_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+    mo[lc + 4..lc + 8].copy_from_slice(&232u32.to_le_bytes());
+    mo[lc + 8..lc + 14].copy_from_slice(b"__TEXT");
+    mo[lc + 24..lc + 32].copy_from_slice(&0x100000000u64.to_le_bytes()); // vmaddr
+    mo[lc + 32..lc + 40].copy_from_slice(&0x1000u64.to_le_bytes()); // vmsize
+    mo[lc + 40..lc + 48].copy_from_slice(&0u64.to_le_bytes()); // fileoff
+    mo[lc + 48..lc + 56].copy_from_slice(&0x300u64.to_le_bytes()); // filesize
+    mo[lc + 56..lc + 60].copy_from_slice(&5u32.to_le_bytes()); // maxprot R|X
+    mo[lc + 60..lc + 64].copy_from_slice(&5u32.to_le_bytes()); // initprot R|X
+    mo[lc + 64..lc + 68].copy_from_slice(&2u32.to_le_bytes()); // nsects = 2
+
+    // section_64 #1: __text at lc + 72
+    let s1 = lc + 72;
+    mo[s1..s1 + 6].copy_from_slice(b"__text");
+    mo[s1 + 16..s1 + 22].copy_from_slice(b"__TEXT");
+    mo[s1 + 32..s1 + 40].copy_from_slice(&0x100000200u64.to_le_bytes()); // addr
+    mo[s1 + 40..s1 + 48].copy_from_slice(&6u64.to_le_bytes()); // size
+    mo[s1 + 48..s1 + 52].copy_from_slice(&0x200u32.to_le_bytes()); // offset
+    mo[s1 + 64..s1 + 68].copy_from_slice(&0x80000400u32.to_le_bytes()); // S_ATTR_PURE_INSTRUCTIONS
+
+    // section_64 #2: __cstring at lc + 152
+    let s2 = lc + 152;
+    mo[s2..s2 + 9].copy_from_slice(b"__cstring");
+    mo[s2 + 16..s2 + 22].copy_from_slice(b"__TEXT");
+    mo[s2 + 32..s2 + 40].copy_from_slice(&0x100000220u64.to_le_bytes());
+    mo[s2 + 40..s2 + 48].copy_from_slice(&18u64.to_le_bytes());
+    mo[s2 + 48..s2 + 52].copy_from_slice(&0x220u32.to_le_bytes());
+    mo[s2 + 64..s2 + 68].copy_from_slice(&0x2u32.to_le_bytes()); // S_CSTRING_LITERALS
+
+    // LC_MAIN at offset 264 (24 bytes)
+    let lm = lc + 232;
+    mo[lm..lm + 4].copy_from_slice(&0x8000_0028u32.to_le_bytes());
+    mo[lm + 4..lm + 8].copy_from_slice(&24u32.to_le_bytes());
+    mo[lm + 8..lm + 16].copy_from_slice(&0x200u64.to_le_bytes()); // entryoff
+
+    // Code at 0x200 & string at 0x220
+    mo[0x200..0x206].copy_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3]);
+    mo[0x220..0x231].copy_from_slice(b"MACHO64_READY_OK\0");
+    mo
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[tokio::test]
+async fn manifest_descriptor_and_backends_action_validate() {
+    let manifest = ModuleManifest::from_toml_str(module_manifest_toml())
+        .expect("oms-module.toml must parse and validate");
+    assert_eq!(manifest.module_id, ModuleId::new(MODULE_ID).unwrap());
+    assert_eq!(manifest.publisher_id, PublisherId::new("oms-dev").unwrap());
+    assert_eq!(manifest.trust_class, TrustClass::ConfinedNative);
+    assert_eq!(manifest.transport, ModuleTransport::NativeRpcStdio);
+    assert_eq!(manifest.interfaces.len(), 1);
+    assert_eq!(manifest.interfaces[0].slot, ContractSlot::Tool);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = DisasmTool::new(DisasmToolConfig::new(tmp.path()));
+    let desc = tool.descriptor();
+    assert_eq!(desc.tool_id, DISASM_TOOL_ID);
+    assert_eq!(desc.mount_mode, MountMode::LazyXdev);
+    assert_eq!(desc.speculation_class, SpeculationClass::None);
+
+    let out = tool
+        .execute(
+            make_invocation(1, serde_json::json!({ "action": "backends" })),
+            make_ctx(1),
+        )
+        .await
+        .expect("backends action must succeed");
+    assert!(!out.is_error);
+    let backends = out.details_json["backends"].as_array().unwrap();
+    let ids: Vec<&str> = backends
+        .iter()
+        .map(|b| b["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["native-binary", "ida", "ghidra", "binaryninja"]);
+}
+
+#[tokio::test]
+async fn elf64_x86_64_open_sql_query_annotate_comments_and_save_output_db() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let elf_path = tmp.path().join("sample.elf");
+    std::fs::write(&elf_path, build_synthetic_elf64_x86_64()).expect("write synthetic ELF64");
+
+    let tool = DisasmTool::new(DisasmToolConfig::new(tmp.path()));
+
+    // 1. Open ELF64 binary with output_db inside workspace
+    let open_out = tool
+        .execute(
+            make_invocation(
+                10,
+                serde_json::json!({
+                    "action": "open",
+                    "backend": "native-binary",
+                    "file": "sample.elf",
+                    "output_db": "db/sample_analysis.sqlite"
+                }),
+            ),
+            make_ctx(10),
+        )
+        .await
+        .expect("open synthetic ELF64 must succeed");
+
+    let target_id = open_out.details_json["target"].as_str().unwrap().to_owned();
+    assert_eq!(open_out.details_json["opened"]["processor"], "x86_64");
+    assert_eq!(open_out.details_json["opened"]["bits"], 64);
+
+    // 2. Query functions: main (0x401000, size 13) and helper (0x401010, size 6)
+    let fn_out = tool
+        .execute(
+            make_invocation(
+                11,
+                serde_json::json!({
+                    "action": "query",
+                    "target": target_id,
+                    "sql": "SELECT name, addr, size FROM functions ORDER BY addr"
+                }),
+            ),
+            make_ctx(11),
+        )
+        .await
+        .expect("SELECT functions must succeed");
+    assert_eq!(fn_out.details_json["scheduling_class"], "read");
+    let fn_rows = fn_out.details_json["query"]["rows"].as_array().unwrap();
+    assert_eq!(fn_rows.len(), 2);
+    assert_eq!(fn_rows[0]["name"], "main");
+    assert_eq!(fn_rows[0]["addr"], 0x401000);
+    assert_eq!(fn_rows[0]["size"], 13);
+    assert_eq!(fn_rows[1]["name"], "helper");
+    assert_eq!(fn_rows[1]["addr"], 0x401010);
+    assert_eq!(fn_rows[1]["size"], 6);
+
+    // 3. Query strings from .rodata
+    let str_out = tool
+        .execute(
+            make_invocation(
+                12,
+                serde_json::json!({
+                    "action": "query",
+                    "target": target_id,
+                    "sql": "SELECT value, addr_hex, section FROM strings ORDER BY addr"
+                }),
+            ),
+            make_ctx(12),
+        )
+        .await
+        .expect("SELECT strings must succeed");
+    let str_rows = str_out.details_json["query"]["rows"].as_array().unwrap();
+    assert_eq!(str_rows.len(), 2);
+    assert_eq!(str_rows[0]["value"], "OMS_DISASM_MAGIC_BANNER");
+    assert_eq!(str_rows[0]["addr_hex"], "0x402000");
+    assert_eq!(str_rows[0]["section"], ".rodata");
+    assert_eq!(str_rows[1]["value"], "helper_diagnostic_ok");
+
+    // 4. Query xrefs (`CALL rel32` @ 0x401004 -> `helper` @ 0x401010)
+    let xref_out = tool
+        .execute(
+            make_invocation(
+                13,
+                serde_json::json!({
+                    "action": "query",
+                    "target": target_id,
+                    "sql": "SELECT from_addr, to_addr, kind, from_func, to_func FROM xrefs"
+                }),
+            ),
+            make_ctx(13),
+        )
+        .await
+        .expect("SELECT xrefs must succeed");
+    let xref_rows = xref_out.details_json["query"]["rows"].as_array().unwrap();
+    assert_eq!(xref_rows.len(), 1);
+    assert_eq!(xref_rows[0]["from_addr"], 0x401004);
+    assert_eq!(xref_rows[0]["to_addr"], 0x401010);
+    assert_eq!(xref_rows[0]["kind"], "call");
+    assert_eq!(xref_rows[0]["from_func"], "main");
+    assert_eq!(xref_rows[0]["to_func"], "helper");
+
+    // 5. Query decoded instructions inside `main`
+    let insn_out = tool
+        .execute(
+            make_invocation(
+                14,
+                serde_json::json!({
+                    "action": "query",
+                    "target": target_id,
+                    "sql": "SELECT mnemonic, operands FROM instructions WHERE func_name = 'main' ORDER BY addr"
+                }),
+            ),
+            make_ctx(14),
+        )
+        .await
+        .expect("SELECT instructions must succeed");
+    let mnemonics: Vec<&str> = insn_out.details_json["query"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["mnemonic"].as_str().unwrap())
+        .collect();
+    assert_eq!(mnemonics, vec!["push", "mov", "call", "xor", "pop", "ret"]);
+
+    // 6. Annotate writable `comments` table via SQL INSERT
+    let comment_out = tool
+        .execute(
+            make_invocation(
+                15,
+                serde_json::json!({
+                    "action": "query",
+                    "target": target_id,
+                    "sql": "INSERT INTO comments (addr, comment, author) VALUES (4198400, 'verified main entry prologue', 're-analyst')"
+                }),
+            ),
+            make_ctx(15),
+        )
+        .await
+        .expect("INSERT INTO comments must succeed");
+    assert_eq!(comment_out.details_json["scheduling_class"], "write");
+    assert_eq!(comment_out.details_json["query"]["rows_affected"], 1);
+
+    // 7. Save to output_db, close target, and verify persisted SQLite database on disk
+    let save_out = tool
+        .execute(
+            make_invocation(16, serde_json::json!({ "action": "save", "target": target_id })),
+            make_ctx(16),
+        )
+        .await
+        .expect("save must succeed");
+    assert_eq!(save_out.details_json["execution"]["result"]["saved"], true);
+
+    tool.execute(
+        make_invocation(17, serde_json::json!({ "action": "close", "target": target_id })),
+        make_ctx(17),
+    )
+    .await
+    .expect("close must succeed");
+
+    let db_file = tmp.path().join("db/sample_analysis.sqlite");
+    assert!(db_file.is_file(), "saved output_db must exist on disk");
+    let verify_conn = rusqlite::Connection::open(&db_file).expect("open saved output_db");
+    let saved_comment: String = verify_conn
+        .query_row(
+            "SELECT comment FROM comments WHERE addr = 4198400",
+            [],
+            |row| row.get(0),
+        )
+        .expect("comment must be persisted in output_db");
+    assert_eq!(saved_comment, "verified main entry prologue");
+}
+
+#[tokio::test]
+async fn pe32_plus_and_macho64_identification_and_disassembly() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("app.exe"), build_synthetic_pe32_plus()).unwrap();
+    std::fs::write(tmp.path().join("app.macho"), build_synthetic_macho64()).unwrap();
+
+    let tool = DisasmTool::new(DisasmToolConfig::new(tmp.path()));
+
+    // PE32+
+    let pe_open = tool
+        .execute(
+            make_invocation(20, serde_json::json!({ "action": "open", "file": "app.exe" })),
+            make_ctx(20),
+        )
+        .await
+        .expect("open PE32+ must succeed");
+    let pe_target = pe_open.details_json["target"].as_str().unwrap();
+    assert_eq!(pe_open.details_json["opened"]["metadata"]["format"], "PE32+");
+    assert_eq!(pe_open.details_json["opened"]["processor"], "x86_64");
+
+    let pe_str = tool
+        .execute(
+            make_invocation(
+                21,
+                serde_json::json!({
+                    "action": "query",
+                    "target": pe_target,
+                    "sql": "SELECT value FROM strings"
+                }),
+            ),
+            make_ctx(21),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pe_str.details_json["query"]["rows"][0]["value"],
+        "PE32PLUS_READY_OK!"
+    );
+
+    // Mach-O 64
+    let mo_open = tool
+        .execute(
+            make_invocation(22, serde_json::json!({ "action": "open", "file": "app.macho" })),
+            make_ctx(22),
+        )
+        .await
+        .expect("open Mach-O 64 must succeed");
+    let mo_target = mo_open.details_json["target"].as_str().unwrap();
+    assert_eq!(
+        mo_open.details_json["opened"]["metadata"]["format"],
+        "Mach-O 64"
+    );
+    assert_eq!(mo_open.details_json["opened"]["processor"], "x86_64");
+
+    let mo_str = tool
+        .execute(
+            make_invocation(
+                23,
+                serde_json::json!({
+                    "action": "query",
+                    "target": mo_target,
+                    "sql": "SELECT value FROM strings"
+                }),
+            ),
+            make_ctx(23),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        mo_str.details_json["query"]["rows"][0]["value"],
+        "MACHO64_READY_OK"
+    );
+}
+
+#[tokio::test]
+async fn sql_safety_policy_rejects_attach_drop_pragma_and_schema_tampering_fail_closed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("sample.elf"), build_synthetic_elf64_x86_64()).unwrap();
+    let tool = DisasmTool::new(DisasmToolConfig::new(tmp.path()));
+
+    let open_out = tool
+        .execute(
+            make_invocation(30, serde_json::json!({ "action": "open", "file": "sample.elf" })),
+            make_ctx(30),
+        )
+        .await
+        .unwrap();
+    let target = open_out.details_json["target"].as_str().unwrap();
+
+    let hostile_queries = [
+        "ATTACH DATABASE '/etc/passwd' AS leaked",
+        "DROP TABLE functions",
+        "ALTER TABLE functions ADD COLUMN pwn TEXT",
+        "PRAGMA database_list",
+        "SELECT name FROM functions; DROP TABLE functions",
+        "SELECT name FROM functions; ATTACH DATABASE '/etc/passwd' AS p",
+        "DELETE FROM functions WHERE name = 'main'",
+        "UPDATE sections SET flags = 'RWX'",
+        "INSERT INTO functions (name, addr, addr_hex, size, section, source) VALUES ('evil', 0, '0x0', 1, '.text', 'x')",
+        "SELECT load_extension('/tmp/evil.so')",
+        "CREATE TABLE backdoor (x TEXT)",
+        "VACUUM INTO '/tmp/escape.db'",
+    ];
+
+    for (idx, bad_sql) in hostile_queries.iter().enumerate() {
+        let err = tool
+            .execute(
+                make_invocation(
+                    40 + idx as u64,
+                    serde_json::json!({
+                        "action": "query",
+                        "target": target,
+                        "sql": bad_sql
+                    }),
+                ),
+                make_ctx(40 + idx as u64),
+            )
+            .await
+            .expect_err(&format!("hostile SQL must fail closed: {bad_sql}"));
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "expected CapabilityDenied for `{bad_sql}`, got {err:?}"
+        );
+    }
+
+    // Verify `functions` table remained completely untouched.
+    let intact = tool
+        .execute(
+            make_invocation(
+                60,
+                serde_json::json!({
+                    "action": "query",
+                    "target": target,
+                    "sql": "SELECT COUNT(*) AS cnt FROM functions"
+                }),
+            ),
+            make_ctx(60),
+        )
+        .await
+        .unwrap();
+    assert_eq!(intact.details_json["query"]["rows"][0]["cnt"], 2);
+}
+
+#[tokio::test]
+async fn stateful_session_ownership_fencing_blocks_foreign_allows_takeover_and_releases() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("sample.elf"), build_synthetic_elf64_x86_64()).unwrap();
+    let tool = DisasmTool::new(DisasmToolConfig::new(tmp.path()));
+
+    // 1. Open and claim target with stateful=true, session_id="agent-A"
+    let open_out = tool
+        .execute(
+            make_invocation(
+                70,
+                serde_json::json!({
+                    "action": "open",
+                    "file": "sample.elf",
+                    "stateful": true,
+                    "session_id": "agent-A"
+                }),
+            ),
+            make_ctx(70),
+        )
+        .await
+        .unwrap();
+    let target = open_out.details_json["target"].as_str().unwrap();
+    assert_eq!(open_out.details_json["opened"]["sessionId"], "agent-A");
+
+    // 2. agent-A stores stateful variable in namespace
+    let set_out = tool
+        .execute(
+            make_invocation_with_caps(
+                71,
+                serde_json::json!({
+                    "action": "execute",
+                    "target": target,
+                    "stateful": true,
+                    "session_id": "agent-A",
+                    "code": "set stage = \"owned-by-A\""
+                }),
+                vec![script_exec_cap()],
+            ),
+            make_ctx(71),
+        )
+        .await
+        .expect("owner agent-A execute must succeed");
+    assert_eq!(set_out.details_json["execution"]["result"], "owned-by-A");
+
+    // 3. Foreign session "agent-B" attempting `execute` -> ForeignOwnerConflict!
+    let foreign_exec_err = tool
+        .execute(
+            make_invocation_with_caps(
+                72,
+                serde_json::json!({
+                    "action": "execute",
+                    "target": target,
+                    "stateful": true,
+                    "session_id": "agent-B",
+                    "code": "set stage = \"hijacked\""
+                }),
+                vec![script_exec_cap()],
+            ),
+            make_ctx(72),
+        )
+        .await
+        .expect_err("foreign session agent-B execute must be rejected fail-closed");
+    match &foreign_exec_err {
+        SdkError::CapabilityDenied(msg) => assert!(
+            msg.contains("ForeignOwnerConflict"),
+            "expected ForeignOwnerConflict, got: {msg}"
+        ),
+        other => panic!("expected CapabilityDenied(ForeignOwnerConflict), got {other:?}"),
+    }
+
+    // 4. Foreign session "agent-B" attempting `reset` WITHOUT `takeover=true` -> ForeignOwnerConflict!
+    let foreign_reset_err = tool
+        .execute(
+            make_invocation(
+                73,
+                serde_json::json!({
+                    "action": "reset",
+                    "target": target,
+                    "session_id": "agent-B"
+                }),
+            ),
+            make_ctx(73),
+        )
+        .await
+        .expect_err("foreign reset without takeover=true must be rejected fail-closed");
+    match &foreign_reset_err {
+        SdkError::CapabilityDenied(msg) => assert!(msg.contains("ForeignOwnerConflict")),
+        other => panic!("expected CapabilityDenied(ForeignOwnerConflict), got {other:?}"),
+    }
+
+    // Verify agent-A's variable is still intact after blocked foreign attempts!
+    let get_a = tool
+        .execute(
+            make_invocation_with_caps(
+                74,
+                serde_json::json!({
+                    "action": "execute",
+                    "target": target,
+                    "stateful": true,
+                    "session_id": "agent-A",
+                    "code": "get stage"
+                }),
+                vec![script_exec_cap()],
+            ),
+            make_ctx(74),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_a.details_json["execution"]["result"], "owned-by-A");
+
+    // 5. Explicit user-directed `reset` WITH `takeover = true` transfers ownership to "agent-B"
+    let takeover_out = tool
+        .execute(
+            make_invocation(
+                75,
+                serde_json::json!({
+                    "action": "reset",
+                    "target": target,
+                    "session_id": "agent-B",
+                    "takeover": true
+                }),
+            ),
+            make_ctx(75),
+        )
+        .await
+        .expect("explicit takeover=true reset must succeed");
+    assert_eq!(takeover_out.details_json["owner_session_id"], "agent-B");
+    assert_eq!(takeover_out.details_json["approval_severity"], "high");
+
+    // Previous owner "agent-A" is now foreign and blocked, and namespace was wiped!
+    let old_owner_err = tool
+        .execute(
+            make_invocation_with_caps(
+                76,
+                serde_json::json!({
+                    "action": "execute",
+                    "target": target,
+                    "stateful": true,
+                    "session_id": "agent-A",
+                    "code": "get stage"
+                }),
+                vec![script_exec_cap()],
+            ),
+            make_ctx(76),
+        )
+        .await
+        .expect_err("displaced agent-A must now fail closed");
+    assert!(matches!(old_owner_err, SdkError::CapabilityDenied(_)));
+
+    let get_b = tool
+        .execute(
+            make_invocation_with_caps(
+                77,
+                serde_json::json!({
+                    "action": "execute",
+                    "target": target,
+                    "stateful": true,
+                    "session_id": "agent-B",
+                    "code": "get stage"
+                }),
+                vec![script_exec_cap()],
+            ),
+            make_ctx(77),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_b.details_json["execution"]["result"], serde_json::Value::Null);
+
+    // 6. `reset` with `release = true` clears ownership completely
+    let release_out = tool
+        .execute(
+            make_invocation(
+                78,
+                serde_json::json!({
+                    "action": "reset",
+                    "target": target,
+                    "session_id": "agent-B",
+                    "release": true
+                }),
+            ),
+            make_ctx(78),
+        )
+        .await
+        .expect("release=true reset must succeed");
+    assert_eq!(
+        release_out.details_json["owner_session_id"],
+        serde_json::Value::Null
+    );
+
+    // Now "agent-C" can claim the released target cleanly!
+    let claim_c = tool
+        .execute(
+            make_invocation_with_caps(
+                79,
+                serde_json::json!({
+                    "action": "execute",
+                    "target": target,
+                    "stateful": true,
+                    "session_id": "agent-C",
+                    "code": "set stage = \"claimed-by-C\""
+                }),
+                vec![script_exec_cap()],
+            ),
+            make_ctx(79),
+        )
+        .await
+        .expect("agent-C must be able to claim released target");
+    assert_eq!(claim_c.details_json["execution"]["result"], "claimed-by-C");
+}
+
+#[tokio::test]
+async fn script_exec_and_external_headless_bridge_enforce_capabilities_fail_closed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("sample.elf"), build_synthetic_elf64_x86_64()).unwrap();
+
+    let mock_transport = Arc::new(MockExternalBridgeTransport::new());
+    let bridge = Arc::new(ExternalDisasmBridge::new(mock_transport.clone()));
+    let tool = DisasmTool::new(
+        DisasmToolConfig::new(tmp.path()).with_external_bridge(bridge),
+    );
+
+    // Verify `analyze_disasm_action` classifies `execute` as Critical + Exec
+    let exec_input: DisasmInput = serde_json::from_value(serde_json::json!({
+        "action": "execute",
+        "target": "native-1",
+        "code": "summary"
+    }))
+    .unwrap();
+    let exec_analysis = analyze_disasm_action(&exec_input).unwrap();
+    assert_eq!(exec_analysis.action, DisasmAction::Execute);
+    assert_eq!(exec_analysis.scheduling_class, SchedulingClass::Exec);
+    assert_eq!(exec_analysis.approval_severity, ApprovalSeverity::Critical);
+    assert!(exec_analysis.requires_script_exec_approval);
+
+    let opened = tool
+        .execute(
+            make_invocation(80, serde_json::json!({ "action": "open", "file": "sample.elf" })),
+            make_ctx(80),
+        )
+        .await
+        .unwrap();
+    let native_target = opened.details_json["target"].as_str().unwrap();
+
+    // `execute` WITHOUT DisasmScriptExec capability -> rejected fail-closed!
+    let ungranted_exec = tool
+        .execute(
+            make_invocation(
+                81,
+                serde_json::json!({
+                    "action": "execute",
+                    "target": native_target,
+                    "code": "summary"
+                }),
+            ),
+            make_ctx(81),
+        )
+        .await
+        .expect_err("execute without DisasmScriptExec capability must be denied");
+    assert!(matches!(ungranted_exec, SdkError::CapabilityDenied(_)));
+
+    // External `ida` worker WITHOUT ProcessSpawn("disasm-ida") -> rejected fail-closed!
+    let ungranted_ida_spawn = tool
+        .execute(
+            make_invocation(
+                82,
+                serde_json::json!({
+                    "action": "list",
+                    "backend": "ida"
+                }),
+            ),
+            make_ctx(82),
+        )
+        .await
+        .expect_err("external ida without ProcessSpawn must be denied");
+    assert!(matches!(ungranted_ida_spawn, SdkError::CapabilityDenied(_)));
+
+    // External `ida` endpoint WITHOUT NetworkConnect -> rejected fail-closed!
+    let ungranted_ida_net = tool
+        .execute(
+            make_invocation(
+                83,
+                serde_json::json!({
+                    "action": "list",
+                    "backend": "ida",
+                    "endpoint": "tcp://127.0.0.1:13337"
+                }),
+            ),
+            make_ctx(83),
+        )
+        .await
+        .expect_err("external ida endpoint without NetworkConnect must be denied");
+    assert!(matches!(ungranted_ida_net, SdkError::CapabilityDenied(_)));
+
+    // External `ida` WITH ProcessSpawn("disasm-ida") AND NetworkConnect("tcp://127.0.0.1:13337") -> succeeds!
+    let ida_caps = vec![
+        CapabilitySpec::ProcessSpawn {
+            allowed_program_handles: vec![ResourceHandleId::new(IDA_WORKER_HANDLE).unwrap()],
+            allow_network: false,
+        },
+        CapabilitySpec::NetworkConnect {
+            origin: "tcp://127.0.0.1:13337".to_owned(),
+            protocol: NetworkProtocol::Tcp,
+            redirect_policy: RedirectPolicy::DenyAll,
+        },
+    ];
+    let ida_open = tool
+        .execute(
+            make_invocation_with_caps(
+                84,
+                serde_json::json!({
+                    "action": "open",
+                    "backend": "ida",
+                    "endpoint": "tcp://127.0.0.1:13337",
+                    "file": "sample.elf"
+                }),
+                ida_caps.clone(),
+            ),
+            make_ctx(84),
+        )
+        .await
+        .expect("authorized external IDA bridge open must succeed");
+    assert_eq!(ida_open.details_json["target"], "ida-1");
+    assert_eq!(mock_transport.recorded_requests().len(), 1);
+    assert_eq!(mock_transport.recorded_requests()[0].method, "open");
+}
+
+#[tokio::test]
+async fn workspace_confinement_rejects_outside_paths_traversal_and_symlinks() {
+    let outer = tempfile::tempdir().expect("outer tempdir");
+    let workspace = outer.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let outside_bin = outer.path().join("outside_secret.elf");
+    std::fs::write(&outside_bin, build_synthetic_elf64_x86_64()).unwrap();
+
+    let inside_bin = workspace.join("inside.elf");
+    std::fs::write(&inside_bin, build_synthetic_elf64_x86_64()).unwrap();
+
+    let escaping_symlink = workspace.join("escape_link.elf");
+    std::os::unix::fs::symlink(&outside_bin, &escaping_symlink).unwrap();
+
+    let tool = DisasmTool::new(DisasmToolConfig::new(&workspace));
+
+    for bad_file in [
+        outside_bin.to_str().unwrap(),
+        "../outside_secret.elf",
+        "/etc/passwd",
+        "escape_link.elf",
+    ] {
+        let err = tool
+            .execute(
+                make_invocation(
+                    90,
+                    serde_json::json!({
+                        "action": "open",
+                        "file": bad_file
+                    }),
+                ),
+                make_ctx(90),
+            )
+            .await
+            .expect_err(&format!("outside-workspace file `{bad_file}` must fail closed"));
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "expected CapabilityDenied for `{bad_file}`, got {err:?}"
+        );
+    }
+
+    // Outside-workspace `output_db` must also fail closed!
+    let bad_db_err = tool
+        .execute(
+            make_invocation(
+                95,
+                serde_json::json!({
+                    "action": "open",
+                    "file": "inside.elf",
+                    "output_db": "../escaped.sqlite"
+                }),
+            ),
+            make_ctx(95),
+        )
+        .await
+        .expect_err("outside-workspace output_db must fail closed");
+    assert!(matches!(bad_db_err, SdkError::CapabilityDenied(_)));
+}
+
+#[tokio::test]
+async fn confined_protobuf_stdio_rpc_server_roundtrip() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("rpc_target.elf"), build_synthetic_elf64_x86_64()).unwrap();
+
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_oms-tool-re-disasm"));
+    let mut child = tokio::process::Command::new(&bin)
+        .arg("--connection-epoch")
+        .arg("5")
+        .arg("--workspace-dir")
+        .arg(tmp.path())
+        .arg("--confined")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn oms-tool-re-disasm RPC binary");
+
+    let limits = WireLimits::default();
+    let host_info = default_handshake_info(
+        "oms-disasm-test-host",
+        "0.1.0",
+        TrustClass::TrustedStatic,
+        &[ContractSlot::Tool],
+        &limits,
+    );
+
+    let client = RpcToolClient::from_child(
+        &mut child,
+        ConnectionEpoch::new(5),
+        host_info,
+        Arc::new(NoopHostProxy),
+        limits,
+        WireDeadlines::default(),
+    )
+    .await
+    .expect("RpcToolClient handshake with oms-tool-re-disasm must succeed");
+
+    assert_eq!(client.peer_info().module_id, MODULE_ID);
+
+    let tools = client.list_tools().await.expect("list_tools must succeed");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].tool_id, DISASM_TOOL_ID);
+
+    // Open ELF64 over Protobuf stdio RPC
+    let open_res = client
+        .invoke_tool(make_invocation(
+            100,
+            serde_json::json!({
+                "action": "open",
+                "file": "rpc_target.elf"
+            }),
+        ))
+        .await
+        .expect("RPC open must succeed");
+    let target_id = open_res.details_json["target"].as_str().unwrap().to_owned();
+
+    // Query functions over Protobuf stdio RPC
+    let query_res = client
+        .invoke_tool(make_invocation(
+            101,
+            serde_json::json!({
+                "action": "query",
+                "target": target_id,
+                "sql": "SELECT name FROM functions ORDER BY addr"
+            }),
+        ))
+        .await
+        .expect("RPC SQL query must succeed");
+    assert!(!query_res.is_error);
+    assert!(matches!(
+        &query_res.content_blocks[0],
+        ContentBlock::Text { text } if text.contains("main") && text.contains("helper")
+    ));
+
+    // Verify hostile SQL fails closed over RPC too
+    let rpc_sql_err = client
+        .invoke_tool(make_invocation(
+            102,
+            serde_json::json!({
+                "action": "query",
+                "target": target_id,
+                "sql": "ATTACH DATABASE '/etc/passwd' AS bad"
+            }),
+        ))
+        .await
+        .expect_err("hostile SQL over RPC must fail closed");
+    assert!(matches!(rpc_sql_err, SdkError::CapabilityDenied(_)));
+
+    client.shutdown();
+    drop(client);
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("oms-tool-re-disasm exits promptly")
+        .expect("wait child");
+    assert!(status.success(), "expected clean exit, got {status}");
+}
