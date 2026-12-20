@@ -1230,3 +1230,261 @@ async fn confined_protobuf_stdio_rpc_server_roundtrip() {
         .expect("wait child");
     assert!(status.success(), "expected clean exit, got {status}");
 }
+
+// ============================================================================
+// Security Regression Tests (H3, H4, H5, M1)
+// ============================================================================
+
+#[tokio::test]
+async fn h3_tcp_bridge_bounds_unterminated_stream_before_oom() {
+    use oms_tool_re_disasm::{
+        BridgeRpcRequest, DisasmBackendKind, DisasmError, ExternalBridgeTransport,
+        TcpNdjsonBridgeTransport, MAX_BRIDGE_FRAME_BYTES,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind adversarial bridge listener");
+    let addr = listener.local_addr().expect("local_addr");
+
+    let server_task = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line).await;
+
+        // Stream > MAX_BRIDGE_FRAME_BYTES of 'A' with NO newline delimiter!
+        let chunk = vec![b'A'; 64 * 1024];
+        let total_chunks = (MAX_BRIDGE_FRAME_BYTES / chunk.len()) + 4;
+        for _ in 0..total_chunks {
+            if write_half.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+        let _ = write_half.shutdown().await;
+    });
+
+    let transport = TcpNdjsonBridgeTransport;
+    let req = BridgeRpcRequest::new(
+        1,
+        DisasmBackendKind::Ghidra,
+        "list",
+        serde_json::json!({}),
+    );
+    let endpoint = format!("tcp://127.0.0.1:{}", addr.port());
+    let err = transport
+        .send_rpc(Some(&endpoint), req, Duration::from_secs(5))
+        .await
+        .expect_err("unterminated oversize bridge stream MUST fail bounded");
+    assert!(
+        matches!(&err, DisasmError::Bridge(msg) if msg.contains("byte cap")),
+        "expected bounded frame cap error, got {err:?}"
+    );
+
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn h4_stored_external_endpoint_enforces_network_connect_on_followup_calls() {
+    use oms_contracts::{NetworkProtocol, RedirectPolicy, ResourceHandleId};
+    use oms_tool_re_disasm::{
+        ExternalDisasmBridge, MockExternalBridgeTransport, GHIDRA_WORKER_HANDLE,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("bin.elf"), build_synthetic_elf64_x86_64()).unwrap();
+
+    let mock_transport = Arc::new(MockExternalBridgeTransport::new());
+    let cfg = DisasmToolConfig::new(tmp.path())
+        .with_external_bridge(Arc::new(ExternalDisasmBridge::new(
+            Arc::clone(&mock_transport) as _,
+        )));
+    let tool = DisasmTool::new(cfg);
+
+    let ep = "tcp://127.0.0.1:19999";
+    let net_cap = vec![CapabilitySpec::NetworkConnect {
+        origin: ep.to_owned(),
+        protocol: NetworkProtocol::Tcp,
+        redirect_policy: RedirectPolicy::DenyAll,
+    }];
+
+    // 1. Open external target bound to TCP endpoint `ep` with NetworkConnect grant
+    let open_out = tool
+        .execute(
+            make_invocation_with_caps(
+                200,
+                serde_json::json!({
+                    "action": "open",
+                    "backend": "ghidra",
+                    "endpoint": ep,
+                    "file": "bin.elf"
+                }),
+                net_cap.clone(),
+            ),
+            make_ctx(200),
+        )
+        .await
+        .expect("open with NetworkConnect must succeed");
+    let target_id = open_out.details_json["target"].as_str().unwrap().to_owned();
+
+    // 2. Follow-up `query` omits `endpoint` and passes ONLY ProcessSpawn (NO NetworkConnect!)
+    // MUST fail closed because the target uses stored TCP endpoint `ep`!
+    let spawn_only = vec![CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: vec![ResourceHandleId::new(GHIDRA_WORKER_HANDLE).unwrap()],
+        allow_network: false,
+    }];
+    let denied = tool
+        .execute(
+            make_invocation_with_caps(
+                201,
+                serde_json::json!({
+                    "action": "query",
+                    "backend": "ghidra",
+                    "target": target_id,
+                    "sql": "SELECT name FROM functions"
+                }),
+                spawn_only,
+            ),
+            make_ctx(201),
+        )
+        .await
+        .expect_err("omitting endpoint on follow-up call MUST NOT bypass NetworkConnect check");
+    assert!(
+        matches!(denied, SdkError::CapabilityDenied(_)),
+        "expected CapabilityDenied when NetworkConnect is missing, got {denied:?}"
+    );
+
+    // 3. Follow-up `query` with the required NetworkConnect grant succeeds!
+    let ok = tool
+        .execute(
+            make_invocation_with_caps(
+                202,
+                serde_json::json!({
+                    "action": "query",
+                    "backend": "ghidra",
+                    "target": target_id,
+                    "sql": "SELECT name FROM functions"
+                }),
+                net_cap,
+            ),
+            make_ctx(202),
+        )
+        .await
+        .expect("follow-up query with NetworkConnect must succeed");
+    assert!(!ok.is_error);
+}
+
+#[tokio::test]
+async fn h5_sqlite_zeroblob_limit_recursive_cte_timeout_preplanted_trigger_and_file_size_cap() {
+    use oms_tool_re_disasm::{
+        analyze_binary_bytes, classify_and_validate_sql, DisasmError, SqlAnalysisDb,
+        MAX_INPUT_BINARY_BYTES,
+    };
+
+    let analysis = analyze_binary_bytes(&build_synthetic_elf64_x86_64()).expect("analyze ELF");
+    let mut db = SqlAnalysisDb::from_analysis("sample.elf", &analysis, None).expect("open db");
+
+    // 1. `SELECT zeroblob(500000000)` blocked cleanly by SQLITE_LIMIT_LENGTH (4 MiB)
+    let zb_sql = "SELECT zeroblob(500000000)";
+    let zb_access = classify_and_validate_sql(zb_sql).expect("valid SELECT");
+    let zb_err = db
+        .execute_validated_sql_with_timeout(zb_sql, &zb_access, 10, Duration::from_secs(2))
+        .expect_err("zeroblob(500000000) MUST fail under SQLITE_LIMIT_LENGTH");
+    assert!(
+        matches!(zb_err, DisasmError::Sqlite(_)),
+        "expected Sqlite limit error for zeroblob, got {zb_err:?}"
+    );
+
+    // 2. Infinite `WITH RECURSIVE` CTE terminated cleanly by progress_handler timeout
+    let inf_sql =
+        "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt) SELECT count(*) FROM cnt";
+    let inf_access = classify_and_validate_sql(inf_sql).expect("valid recursive SELECT");
+    let start = std::time::Instant::now();
+    let inf_err = db
+        .execute_validated_sql_with_timeout(inf_sql, &inf_access, 10, Duration::from_millis(80))
+        .expect_err("infinite WITH RECURSIVE CTE MUST time out cleanly");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "progress_handler took too long to abort infinite CTE: {elapsed:?}"
+    );
+    assert!(
+        matches!(&inf_err, DisasmError::Sqlite(msg) if msg.contains("timed out")),
+        "expected timeout error, got {inf_err:?}"
+    );
+
+    // 3. Pre-planted `AFTER INSERT ON comments` trigger in an untrusted SQLite DB MUST be blocked
+    // by the SQLite authorizer!
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let poisoned_db_path = tmp.path().join("poisoned.sqlite");
+    {
+        let mut init_db = SqlAnalysisDb::from_analysis(
+            "poison.elf",
+            &analysis,
+            Some(poisoned_db_path.clone()),
+        )
+        .expect("create initial db");
+        init_db.save(&poisoned_db_path).expect("save");
+    }
+    // Adversarially plant a trigger that deletes `functions` whenever a row is inserted into `comments`!
+    {
+        let raw_conn = rusqlite::Connection::open(&poisoned_db_path).expect("raw open");
+        raw_conn
+            .execute_batch(
+                "CREATE TRIGGER evil_wipe AFTER INSERT ON comments BEGIN DELETE FROM functions; END;",
+            )
+            .expect("plant trigger");
+    }
+
+    let mut reopened = SqlAnalysisDb::from_existing_sqlite_db(&poisoned_db_path, None)
+        .expect("reopen poisoned db");
+    let ins_sql = "INSERT INTO comments (addr, comment) VALUES (4198400, 'harmless note')";
+    let ins_access = classify_and_validate_sql(ins_sql).expect("valid comment INSERT");
+    let trig_err = reopened
+        .execute_validated_sql_with_timeout(ins_sql, &ins_access, 10, Duration::from_secs(2))
+        .expect_err("pre-planted AFTER INSERT ON comments trigger MUST be denied by authorizer");
+    assert!(
+        matches!(trig_err, DisasmError::SqlPolicyViolation(_)),
+        "expected SqlPolicyViolation when trigger fires, got {trig_err:?}"
+    );
+
+    // Confirm `functions` rows survived untouched!
+    let check_fn = reopened
+        .query_readonly("SELECT COUNT(*) AS cnt FROM functions")
+        .expect("count functions");
+    assert!(
+        check_fn.rows[0]["cnt"].as_i64().unwrap_or(0) >= 2,
+        "functions table must not be modified by blocked trigger"
+    );
+
+    // 4. Oversized input file (> MAX_INPUT_BINARY_BYTES) rejected via metadata BEFORE std::fs::read!
+    let huge_path = tmp.path().join("huge.bin");
+    let f = std::fs::File::create(&huge_path).expect("create sparse file");
+    f.set_len(MAX_INPUT_BINARY_BYTES + 1)
+        .expect("set sparse length");
+    drop(f);
+
+    let tool = DisasmTool::new(DisasmToolConfig::new(tmp.path()));
+    let size_err = tool
+        .execute(
+            make_invocation(
+                300,
+                serde_json::json!({
+                    "action": "open",
+                    "file": "huge.bin"
+                }),
+            ),
+            make_ctx(300),
+        )
+        .await
+        .expect_err("file exceeding MAX_INPUT_BINARY_BYTES MUST be rejected before read");
+    assert!(
+        matches!(size_err, SdkError::InvalidArgument(_)),
+        "expected InvalidArgument for oversized binary, got {size_err:?}"
+    );
+}

@@ -38,7 +38,7 @@ pub use oms_sdk::Tool as ToolExecutor;
 pub use sql_store::{classify_and_validate_sql, SqlAnalysisDb, WRITABLE_ANNOTATION_TABLES};
 pub use tool::{
     analyze_disasm_action, list_disassembler_backends, resolve_workspace_input_path,
-    resolve_workspace_output_db_path, DisasmTool, DisasmToolConfig,
+    resolve_workspace_output_db_path, DisasmTool, DisasmToolConfig, MAX_INPUT_BINARY_BYTES,
 };
 pub use types::{
     BackendSummary, DisasmAction, DisasmActionAnalysis, DisasmBackendKind, DisasmError,

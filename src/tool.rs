@@ -687,6 +687,9 @@ fn verify_script_exec_capability(
     Ok(())
 }
 
+/// Maximum input binary or SQLite file size permitted by `open` before reading into RAM (64 MiB).
+pub const MAX_INPUT_BINARY_BYTES: u64 = 64 * 1024 * 1024;
+
 // ============================================================================
 // Sandboxed Native-Binary Expression Evaluator (`execute` action)
 // ============================================================================
@@ -695,6 +698,7 @@ fn evaluate_native_script(
     entry: &mut NativeTargetEntry,
     code: &str,
     stateful: bool,
+    timeout: Duration,
 ) -> Result<DisassemblerExecutionResult, DisasmError> {
     let mut ephemeral_vars = BTreeMap::new();
     let mut stdout_lines = Vec::new();
@@ -747,10 +751,10 @@ fn evaluate_native_script(
         } else if line == "summary" {
             let info_q = entry
                 .db
-                .query_readonly("SELECT key, value FROM binary_info ORDER BY key")?;
+                .query_readonly_with_timeout("SELECT key, value FROM binary_info ORDER BY key", timeout)?;
             let fn_q = entry
                 .db
-                .query_readonly("SELECT COUNT(*) AS count FROM functions")?;
+                .query_readonly_with_timeout("SELECT COUNT(*) AS count FROM functions", timeout)?;
             let fn_count = fn_q
                 .rows
                 .first()
@@ -769,7 +773,7 @@ fn evaluate_native_script(
                 entry.info.id, fn_count
             ));
         } else if let Some(sql) = line.strip_prefix("sql ") {
-            let qr = entry.db.query_readonly(sql)?;
+            let qr = entry.db.query_readonly_with_timeout(sql, timeout)?;
             stdout_lines.push(format!("{} rows", qr.rows.len()));
             last_result = serde_json::to_value(qr).unwrap_or(serde_json::Value::Null);
         } else {
@@ -926,6 +930,27 @@ impl DisasmTool {
             )?),
             None => None,
         };
+
+        let meta = std::fs::metadata(&resolved_input).map_err(|e| {
+            DisasmError::BinaryParse(format!(
+                "failed reading metadata for `{}`: {e}",
+                resolved_input.display()
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(DisasmError::InvalidArgument(format!(
+                "input path `{}` must be a regular file",
+                resolved_input.display()
+            )));
+        }
+        if meta.len() > MAX_INPUT_BINARY_BYTES {
+            return Err(DisasmError::InvalidArgument(format!(
+                "input file `{}` is {} bytes, exceeding maximum allowed size of {} bytes",
+                resolved_input.display(),
+                meta.len(),
+                MAX_INPUT_BINARY_BYTES
+            )));
+        }
 
         let bytes = std::fs::read(&resolved_input).map_err(|e| {
             DisasmError::BinaryParse(format!(
@@ -1219,10 +1244,25 @@ impl Tool for DisasmTool {
         }
 
         // Enforce ProcessSpawn / NetworkConnect capability gating on external headless bridges.
+        // Resolve any target-stored TCP endpoint BEFORE checking capabilities so omitting `endpoint`
+        // on follow-up `query`/`execute`/`reset`/`save`/`close` calls NEVER bypasses `NetworkConnect`!
         if backend != DisasmBackendKind::NativeBinary {
+            let stored_ep: Option<String> = input
+                .target
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .and_then(|target_id| {
+                    let guard = self.registry.lock().expect("registry mutex not poisoned");
+                    guard
+                        .external_targets
+                        .get(target_id)
+                        .and_then(|ext| ext.endpoint.clone())
+                });
+            let effective_endpoint = input.endpoint.as_deref().or(stored_ep.as_deref());
             verify_external_bridge_capabilities(
                 backend,
-                input.endpoint.as_deref(),
+                effective_endpoint,
                 &invocation.granted_capabilities,
             )?;
             return self
@@ -1238,7 +1278,7 @@ impl Tool for DisasmTool {
             )
             .await?;
 
-        self.execute_native_backend(&input, &analysis)
+        self.execute_native_backend(&input, &analysis, timeout)
     }
 }
 
@@ -1247,6 +1287,7 @@ impl DisasmTool {
         &self,
         input: &DisasmInput,
         analysis: &DisasmActionAnalysis,
+        timeout: Duration,
     ) -> Result<ToolOutput, SdkError> {
         let backend = DisasmBackendKind::NativeBinary;
         let caps = backend.capabilities();
@@ -1331,9 +1372,12 @@ impl DisasmTool {
                         false,
                     )?;
                     entry.info.session_id = entry.owner_session_id.clone();
-                    entry
-                        .db
-                        .execute_validated_sql(sql, access, self.config.max_query_rows)?
+                    entry.db.execute_validated_sql_with_timeout(
+                        sql,
+                        access,
+                        self.config.max_query_rows,
+                        timeout,
+                    )?
                 };
 
                 let text = format_query(&query_res);
@@ -1375,7 +1419,7 @@ impl DisasmTool {
                     entry.info.session_id = entry.owner_session_id.clone();
                     let is_stateful =
                         input.stateful.unwrap_or(false) || entry.owner_session_id.is_some();
-                    evaluate_native_script(entry, code, is_stateful)?
+                    evaluate_native_script(entry, code, is_stateful, timeout)?
                 };
 
                 let text = format_execution(&exec_res);

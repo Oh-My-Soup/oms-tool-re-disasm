@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 /// Maximum NDJSON response line bytes accepted from an external headless bridge worker (4 MiB).
@@ -118,7 +118,8 @@ impl ExternalBridgeTransport for TcpNdjsonBridgeTransport {
                 .await
                 .map_err(|e| DisasmError::Bridge(format!("bridge flush error: {e}")))?;
 
-            let mut reader = BufReader::new(read_half);
+            let limited = read_half.take((MAX_BRIDGE_FRAME_BYTES + 1) as u64);
+            let mut reader = BufReader::new(limited);
             let mut buf = Vec::new();
             let n = reader
                 .read_until(b'\n', &mut buf)

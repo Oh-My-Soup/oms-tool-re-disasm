@@ -482,11 +482,10 @@ fn parse_elf64(data: &[u8]) -> Result<BinaryAnalysis, DisasmError> {
             continue;
         }
         let source = if sec.sh_type == 2 { "symtab" } else { "dynsym" };
-        let entsize = if sec.sh_entsize >= 24 {
-            sec.sh_entsize as usize
-        } else {
-            24
-        };
+        let entsize = usize::try_from(sec.sh_entsize)
+            .ok()
+            .filter(|&n| n >= 24)
+            .unwrap_or(24);
         let Some(sym_bytes) = slice_section_bytes(data, sec.sh_offset, sec.sh_size) else {
             continue;
         };
@@ -940,7 +939,7 @@ fn finalize_analysis(
                 bytes,
                 sec.addr,
                 &sec.name,
-                MAX_EXTRACTED_STRINGS - strings.len(),
+                MAX_EXTRACTED_STRINGS,
                 &mut strings,
             );
         }
@@ -962,7 +961,7 @@ fn finalize_analysis(
                 bytes,
                 sec.addr,
                 &sec.name,
-                MAX_DECODED_INSTRUCTIONS - instructions.len(),
+                MAX_DECODED_INSTRUCTIONS,
                 &mut instructions,
                 &mut raw_xrefs,
             );

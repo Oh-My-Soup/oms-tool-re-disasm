@@ -7,10 +7,39 @@ use crate::types::{
     DisasmError, DisassemblerQueryResult, SqlAccessKind, DEFAULT_MAX_QUERY_ROWS,
 };
 use rusqlite::config::DbConfig;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use rusqlite::limits::Limit;
 use rusqlite::types::ValueRef;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, ErrorCode};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Maximum string/blob/row size enforced via `SQLITE_LIMIT_LENGTH` (4 MiB).
+pub const SQLITE_MAX_LENGTH_BYTES: i32 = 4 * 1024 * 1024;
+
+/// Maximum SQL text length enforced via `SQLITE_LIMIT_SQL_LENGTH` (64 KiB).
+pub const SQLITE_MAX_SQL_LENGTH_BYTES: i32 = 64 * 1024;
+
+/// Maximum compound SELECT terms enforced via `SQLITE_LIMIT_COMPOUND_SELECT`.
+pub const SQLITE_MAX_COMPOUND_SELECT: i32 = 16;
+
+/// Maximum expression tree depth enforced via `SQLITE_LIMIT_EXPR_DEPTH`.
+pub const SQLITE_MAX_EXPR_DEPTH: i32 = 64;
+
+/// Default SQL execution deadline when caller does not specify an explicit timeout.
+const DEFAULT_SQL_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// SQLite functions forbidden inside the authorizer callback.
+const DENIED_SQL_FUNCTIONS: &[&str] = &[
+    "load_extension",
+    "fts3_tokenizer",
+    "writefile",
+    "readfile",
+    "edit",
+];
 
 /// Explicitly writable annotation tables in the shared SQL analysis interface.
 pub const WRITABLE_ANNOTATION_TABLES: [&str; 2] = ["comments", "function_renames"];
@@ -479,27 +508,72 @@ impl SqlAnalysisDb {
         self.dirty
     }
 
-    /// Execute a pre-validated SQL query (`SELECT` or writable annotation `INSERT`/`UPDATE`/`DELETE`).
+    /// Execute a pre-validated SQL query (`SELECT` or writable annotation `INSERT`/`UPDATE`/`DELETE`)
+    /// using the default SQL execution deadline.
     pub fn execute_validated_sql(
         &mut self,
         sql: &str,
         access: &SqlAccessKind,
         max_rows: usize,
     ) -> Result<DisassemblerQueryResult, DisasmError> {
+        self.execute_validated_sql_with_timeout(sql, access, max_rows, DEFAULT_SQL_QUERY_TIMEOUT)
+    }
+
+    /// Execute a pre-validated SQL query (`SELECT` or writable annotation `INSERT`/`UPDATE`/`DELETE`)
+    /// protected by a strict SQLite authorizer (blocking triggers and unauthorized tables) and a
+    /// `progress_handler` deadline guard (`timeout`).
+    pub fn execute_validated_sql_with_timeout(
+        &mut self,
+        sql: &str,
+        access: &SqlAccessKind,
+        max_rows: usize,
+        timeout: Duration,
+    ) -> Result<DisassemblerQueryResult, DisasmError> {
         let row_cap = max_rows.max(1);
+        let allow_annotation_write = matches!(access, SqlAccessKind::AnnotationWrite { .. });
+
         match access {
             SqlAccessKind::ReadOnlySelect => {
                 self.conn.execute_batch("PRAGMA query_only = ON;")?;
-                let res = run_readonly_select(&self.conn, sql, row_cap);
-                let _ = self.conn.execute_batch("PRAGMA query_only = OFF;");
-                res
             }
             SqlAccessKind::AnnotationWrite { .. } => {
                 self.conn.execute_batch("PRAGMA query_only = OFF;")?;
-                let mut stmt = self.conn.prepare(sql)?;
-                let affected = stmt.execute([])?;
-                self.dirty = true;
-                Ok(DisassemblerQueryResult {
+            }
+        }
+
+        // Install strict SQLite authorizer & progress_handler deadline guard BEFORE prepare/step.
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let timed_out_flag = Arc::clone(&timed_out);
+        let deadline = Instant::now() + timeout;
+        self.conn.progress_handler(
+            4_096,
+            Some(move || {
+                if Instant::now() >= deadline {
+                    timed_out_flag.store(true, Ordering::SeqCst);
+                    true
+                } else {
+                    false
+                }
+            }),
+        );
+
+        self.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            authorize_sqlite_action(ctx, allow_annotation_write)
+        }));
+
+        let exec_res: Result<DisassemblerQueryResult, rusqlite::Error> = match access {
+            SqlAccessKind::ReadOnlySelect => run_readonly_select_raw(&self.conn, sql, row_cap),
+            SqlAccessKind::AnnotationWrite { .. } => {
+                let mut stmt = match self.conn.prepare(sql) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.conn
+                            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+                        self.conn.progress_handler(0, None::<fn() -> bool>);
+                        return Err(map_sqlite_exec_error(e, &timed_out, timeout));
+                    }
+                };
+                stmt.execute([]).map(|affected| DisassemblerQueryResult {
                     columns: vec!["rows_affected".to_owned()],
                     rows: vec![BTreeMap::from([(
                         "rows_affected".to_owned(),
@@ -509,6 +583,25 @@ impl SqlAnalysisDb {
                     rows_affected: Some(affected),
                 })
             }
+        };
+
+        // Always remove hooks before running internal PRAGMAs or returning!
+        self.conn
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        self.conn.progress_handler(0, None::<fn() -> bool>);
+
+        if matches!(access, SqlAccessKind::ReadOnlySelect) {
+            let _ = self.conn.execute_batch("PRAGMA query_only = OFF;");
+        }
+
+        match exec_res {
+            Ok(qr) => {
+                if allow_annotation_write {
+                    self.dirty = true;
+                }
+                Ok(qr)
+            }
+            Err(e) => Err(map_sqlite_exec_error(e, &timed_out, timeout)),
         }
     }
 
@@ -547,20 +640,104 @@ impl SqlAnalysisDb {
 
     /// Convenience read helper used by the sandboxed `native-binary` expression evaluator.
     pub fn query_readonly(&mut self, sql: &str) -> Result<DisassemblerQueryResult, DisasmError> {
+        self.query_readonly_with_timeout(sql, DEFAULT_SQL_QUERY_TIMEOUT)
+    }
+
+    /// Read-only SELECT helper enforcing an explicit execution deadline.
+    pub fn query_readonly_with_timeout(
+        &mut self,
+        sql: &str,
+        timeout: Duration,
+    ) -> Result<DisassemblerQueryResult, DisasmError> {
         let access = classify_and_validate_sql(sql)?;
         if !matches!(access, SqlAccessKind::ReadOnlySelect) {
             return Err(DisasmError::SqlPolicyViolation(
                 "expected read-only SELECT query".to_owned(),
             ));
         }
-        self.execute_validated_sql(sql, &access, DEFAULT_MAX_QUERY_ROWS)
+        self.execute_validated_sql_with_timeout(sql, &access, DEFAULT_MAX_QUERY_ROWS, timeout)
     }
+}
+
+fn authorize_sqlite_action(ctx: AuthContext<'_>, allow_annotation_write: bool) -> Authorization {
+    let is_main_db = ctx
+        .database_name
+        .is_none_or(|db| db.eq_ignore_ascii_case("main"));
+
+    match ctx.action {
+        AuthAction::Select | AuthAction::Recursive => Authorization::Allow,
+        AuthAction::Read { .. } => {
+            if is_main_db {
+                Authorization::Allow
+            } else {
+                Authorization::Deny
+            }
+        }
+        AuthAction::Function { function_name } => {
+            if DENIED_SQL_FUNCTIONS
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(function_name))
+            {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }
+        AuthAction::Insert { table_name }
+        | AuthAction::Update { table_name, .. }
+        | AuthAction::Delete { table_name } => {
+            // Strictly deny writes unless this is an explicit top-level AnnotationWrite
+            // (ctx.accessor.is_none() blocks all pre-planted SQLite triggers!) targeting
+            // an explicitly writable annotation table in `main`.
+            if !allow_annotation_write || ctx.accessor.is_some() || !is_main_db {
+                return Authorization::Deny;
+            }
+            if WRITABLE_ANNOTATION_TABLES
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(table_name))
+            {
+                Authorization::Allow
+            } else {
+                Authorization::Deny
+            }
+        }
+        _ => Authorization::Deny,
+    }
+}
+
+fn map_sqlite_exec_error(
+    err: rusqlite::Error,
+    timed_out: &AtomicBool,
+    timeout: Duration,
+) -> DisasmError {
+    if timed_out.load(Ordering::SeqCst) {
+        return DisasmError::Sqlite(format!(
+            "SQL query timed out after {}ms",
+            timeout.as_millis()
+        ));
+    }
+    if let rusqlite::Error::SqliteFailure(ref f, _) = err {
+        if f.code == ErrorCode::AuthorizationForStatementDenied {
+            return DisasmError::SqlPolicyViolation(format!(
+                "SQLite authorizer denied statement or trigger execution: {err}"
+            ));
+        }
+    }
+    DisasmError::Sqlite(err.to_string())
 }
 
 fn harden_sqlite_connection(conn: &Connection) -> Result<(), DisasmError> {
     let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER, false);
     let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
     let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false);
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, SQLITE_MAX_LENGTH_BYTES);
+    conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, SQLITE_MAX_SQL_LENGTH_BYTES);
+    conn.set_limit(
+        Limit::SQLITE_LIMIT_COMPOUND_SELECT,
+        SQLITE_MAX_COMPOUND_SELECT,
+    );
+    conn.set_limit(Limit::SQLITE_LIMIT_EXPR_DEPTH, SQLITE_MAX_EXPR_DEPTH);
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
     conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA foreign_keys = ON;")?;
     Ok(())
 }
@@ -814,15 +991,16 @@ fn populate_from_analysis(
     Ok(())
 }
 
-fn run_readonly_select(
+fn run_readonly_select_raw(
     conn: &Connection,
     sql: &str,
     max_rows: usize,
-) -> Result<DisassemblerQueryResult, DisasmError> {
+) -> Result<DisassemblerQueryResult, rusqlite::Error> {
     let mut stmt = conn.prepare(sql)?;
     if !stmt.readonly() {
-        return Err(DisasmError::SqlPolicyViolation(
-            "SQLite VDBE compiler reported statement is not read-only".to_owned(),
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_AUTH),
+            Some("SQLite VDBE compiler reported statement is not read-only".to_owned()),
         ));
     }
 
