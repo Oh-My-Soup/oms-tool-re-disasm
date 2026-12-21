@@ -3,8 +3,9 @@ name = "oms-tool-re-disasm"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.100.1"
-license = "MIT OR Apache-2.0"
-description = "Reverse-engineering binary analyzer & headless disassembler tool (`native-binary`, `ida`, `ghidra`, `binaryninja`) with SQL analysis interface and Protobuf stdio RPC server for OMS v2 (RFC-0001 v5 Phase 3)"
+license = "MIT"
+repository = "https://github.com/Oh-My-Soup/oms-tool-re-disasm"
+description = "Binary analysis and disassembly tool for OMS"
 
 [dependencies]
 async-trait = "0.1"
