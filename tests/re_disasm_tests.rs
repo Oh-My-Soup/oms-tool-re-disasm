@@ -1946,3 +1946,22 @@ fn a_database_that_is_no_analysis_is_refused_and_not_changed() {
     // A database of this tool can still be written again.
     SqlAnalysisDb::from_analysis("a.elf", &analysis, Some(own)).expect("replace");
 }
+
+#[test]
+fn a_result_ends_before_it_has_too_many_bytes() {
+    let analysis = analyze_binary_bytes(&build_synthetic_elf64_x86_64()).expect("analyze");
+    let mut db = SqlAnalysisDb::from_analysis("a.elf", &analysis, None).expect("create");
+    let result = db
+        .query_readonly(
+            "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < 50) \
+             SELECT x, printf('%.*c', 100000, 'a') AS filler FROM n",
+        )
+        .expect("the first rows fit");
+    assert_eq!(result.rows.len(), 5);
+    assert_eq!(result.truncated, Some(true));
+
+    let error = db
+        .query_readonly("SELECT printf('%.*c', 1000000, 'a') AS filler")
+        .expect_err("not even one row fits");
+    assert!(error.to_string().contains("substr()"), "got {error}");
+}

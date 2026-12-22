@@ -43,6 +43,10 @@ pub const SQLITE_MAX_EXPR_DEPTH: i32 = 64;
 /// Default SQL execution deadline when caller does not specify an explicit timeout.
 const DEFAULT_SQL_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Most bytes of values in one result. The number of rows is limited too, but a value can have 4 MiB
+/// and a row many values.
+const MAX_RESULT_BYTES: usize = 512 * 1024;
+
 /// SQLite-backed relational database for an opened binary target.
 pub struct SqlAnalysisDb {
     conn: Connection,
@@ -358,8 +362,9 @@ fn run_readonly_select_raw(
     let mut raw_rows = stmt.query([])?;
     let mut rows = Vec::new();
     let mut truncated = false;
+    let mut remaining_bytes = MAX_RESULT_BYTES;
 
-    while let Some(row) = raw_rows.next()? {
+    'rows: while let Some(row) = raw_rows.next()? {
         if rows.len() >= max_rows {
             truncated = true;
             break;
@@ -367,6 +372,25 @@ fn run_readonly_select_raw(
         let mut map = BTreeMap::new();
         for (idx, col_name) in columns.iter().enumerate().take(col_count) {
             let val_ref = row.get_ref(idx)?;
+            let size = col_name.len()
+                + match val_ref {
+                    ValueRef::Text(bytes) => bytes.len(),
+                    ValueRef::Blob(bytes) => bytes.len().saturating_mul(2),
+                    _ => size_of::<u64>(),
+                };
+            let Some(remaining) = remaining_bytes.checked_sub(size) else {
+                if rows.is_empty() {
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_TOOBIG),
+                        Some(format!(
+                            "one row has more than {MAX_RESULT_BYTES} bytes; select parts of the values with substr()"
+                        )),
+                    ));
+                }
+                truncated = true;
+                break 'rows;
+            };
+            remaining_bytes = remaining;
             let json_val = match val_ref {
                 ValueRef::Null => serde_json::Value::Null,
                 ValueRef::Integer(i) => serde_json::json!(i),
