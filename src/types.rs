@@ -1,10 +1,11 @@
 //! Core domain types, action schema, error definitions, and capability analysis for
 //! `oms-tool-re-disasm` (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, R13, B5, Phase 3).
 
+use std::collections::BTreeMap;
+
 use oms_contracts::{ApprovalSeverity, SchedulingClass};
 use oms_sdk::SdkError;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use thiserror::Error;
 
 /// Canonical tool identifier advertised by [`crate::DisasmTool`].

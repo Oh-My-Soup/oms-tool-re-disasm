@@ -5,9 +5,11 @@
 //! functions, printable ASCII/UTF-8 strings with virtual addresses, x86_64 instructions, and
 //! control/data cross-references (`CALL rel32`, `JMP rel8/rel32`, `Jcc`, RIP-relative `LEA`/`CALL`).
 
-use crate::types::DisasmError;
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::types::DisasmError;
 
 /// Minimum printable character run length extracted into the `strings` table.
 pub const MIN_EXTRACTED_STRING_LEN: usize = 4;
@@ -343,7 +345,7 @@ fn parse_elf64(data: &[u8]) -> Result<BinaryAnalysis, DisasmError> {
         other => {
             return Err(DisasmError::BinaryParse(format!(
                 "invalid ELF EI_DATA endianness `{other}`"
-            )))
+            )));
         }
     };
 
@@ -365,7 +367,10 @@ fn parse_elf64(data: &[u8]) -> Result<BinaryAnalysis, DisasmError> {
         let ph_base = usize::try_from(e_phoff)
             .map_err(|_| DisasmError::BinaryParse("e_phoff overflows usize".into()))?;
         for i in 0..e_phnum.min(1024) {
-            let Some(off) = i.checked_mul(e_phentsize).and_then(|v| ph_base.checked_add(v)) else {
+            let Some(off) = i
+                .checked_mul(e_phentsize)
+                .and_then(|v| ph_base.checked_add(v))
+            else {
                 break;
             };
             if off.saturating_add(56) > data.len() {
@@ -406,7 +411,10 @@ fn parse_elf64(data: &[u8]) -> Result<BinaryAnalysis, DisasmError> {
             .map_err(|_| DisasmError::BinaryParse("e_shoff overflows usize".into()))?;
         let mut sh_name_offsets = Vec::with_capacity(e_shnum.min(4096));
         for i in 0..e_shnum.min(4096) {
-            let Some(off) = i.checked_mul(e_shentsize).and_then(|v| sh_base.checked_add(v)) else {
+            let Some(off) = i
+                .checked_mul(e_shentsize)
+                .and_then(|v| sh_base.checked_add(v))
+            else {
                 break;
             };
             if off.saturating_add(64) > data.len() {
@@ -605,14 +613,17 @@ fn parse_pe(data: &[u8]) -> Result<BinaryAnalysis, DisasmError> {
         other => {
             return Err(DisasmError::BinaryParse(format!(
                 "unsupported PE optional header magic 0x{other:04x}"
-            )))
+            )));
         }
     };
 
     let sect_table_off = opt_off + opt_hdr_size;
     let mut sections = Vec::with_capacity(num_sections.min(256));
     for i in 0..num_sections.min(256) {
-        let Some(off) = i.checked_mul(40).and_then(|v| sect_table_off.checked_add(v)) else {
+        let Some(off) = i
+            .checked_mul(40)
+            .and_then(|v| sect_table_off.checked_add(v))
+        else {
             break;
         };
         if off.saturating_add(40) > data.len() {
@@ -742,8 +753,8 @@ fn parse_macho64(data: &[u8], endian: Endian) -> Result<BinaryAnalysis, DisasmEr
                         let size = read_u64(data, sec_off + 40, endian)?;
                         let offset = u64::from(read_u32(data, sec_off + 48, endian)?);
                         let flags = read_u32(data, sec_off + 64, endian)?;
-                        let is_instructions =
-                            (flags & 0x8000_0400) != 0 || (initprot & 4) != 0 && sectname == "__text";
+                        let is_instructions = (flags & 0x8000_0400) != 0
+                            || (initprot & 4) != 0 && sectname == "__text";
                         let sx = if is_instructions { 'X' } else { x };
                         sections.push(AnalyzedSection {
                             name: format!("{s_seg}.{sectname}"),
@@ -1311,12 +1322,7 @@ fn decode_one_x86_64(
     let rex_b = if (rex & 0x01) != 0 { 8 } else { 0 };
 
     let Some(&op) = bytes.get(idx) else {
-        return (
-            1,
-            "db".to_owned(),
-            format!("0x{:02x}", bytes[0]),
-            None,
-        );
+        return (1, "db".to_owned(), format!("0x{:02x}", bytes[0]), None);
     };
     idx += 1;
 
@@ -1513,8 +1519,8 @@ fn decode_one_x86_64(
             if let Some(m) = decode_modrm(bytes, idx, rex, rex_w) {
                 if let Some(&imm8) = bytes.get(idx + m.len) {
                     let subop = (bytes[idx] >> 3) & 0x07;
-                    let mnem = ["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"]
-                        [subop as usize];
+                    let mnem =
+                        ["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"][subop as usize];
                     let val = imm8 as i8;
                     let lit = if val < 0 {
                         format!("-0x{:x}", val.unsigned_abs())
@@ -1537,8 +1543,8 @@ fn decode_one_x86_64(
             if let Some(m) = decode_modrm(bytes, idx, rex, rex_w) {
                 if let Some(imm) = bytes.get(idx + m.len..idx + m.len + 4) {
                     let subop = (bytes[idx] >> 3) & 0x07;
-                    let mnem = ["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"]
-                        [subop as usize];
+                    let mnem =
+                        ["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"][subop as usize];
                     let val = u32::from_le_bytes([imm[0], imm[1], imm[2], imm[3]]);
                     return (
                         idx + m.len + 4,

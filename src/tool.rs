@@ -2,26 +2,34 @@
 //! SQLite relational querying, writable annotations, stateful session ownership fencing,
 //! and high-privilege `DisasmScriptExec` / external headless bridge capability gating.
 
-use crate::external_bridge::{verify_external_bridge_capabilities, ExternalDisasmBridge};
-use crate::native_analyzer::analyze_binary_bytes;
-use crate::sql_store::{classify_and_validate_sql, SqlAnalysisDb};
-use crate::types::{
-    BackendSummary, DisasmAction, DisasmActionAnalysis, DisasmBackendKind, DisasmError,
-    DisasmInput, DisassemblerExecutionResult, DisassemblerQueryResult, DisassemblerTarget,
-    SqlAccessKind, DEFAULT_MAX_QUERY_ROWS, DEFAULT_TIMEOUT_SECS, DISASM_SCRIPT_EXEC_HANDLE,
-    DISASM_TOOL_ID, MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, WORKSPACE_ROOT_HANDLE,
+use std::{
+    collections::BTreeMap,
+    path::{Component, Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
+
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ContentBlock, FsConstraints, MountMode, ResourceHandleId,
     SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
-use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+
+use crate::{
+    external_bridge::{ExternalDisasmBridge, verify_external_bridge_capabilities},
+    native_analyzer::analyze_binary_bytes,
+    sql_store::{SqlAnalysisDb, classify_and_validate_sql},
+    types::{
+        BackendSummary, DEFAULT_MAX_QUERY_ROWS, DEFAULT_TIMEOUT_SECS, DISASM_SCRIPT_EXEC_HANDLE,
+        DISASM_TOOL_ID, DisasmAction, DisasmActionAnalysis, DisasmBackendKind, DisasmError,
+        DisasmInput, DisassemblerExecutionResult, DisassemblerQueryResult, DisassemblerTarget,
+        MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, SqlAccessKind, WORKSPACE_ROOT_HANDLE,
+    },
+};
 
 /// Configuration for [`DisasmTool`].
 #[derive(Clone)]
@@ -499,7 +507,9 @@ fn canonical_workspace_root(workspace_dir: &Path) -> Result<PathBuf, DisasmError
 
 fn validate_path_chars(raw: &str) -> Result<(), DisasmError> {
     if raw.trim().is_empty() {
-        return Err(DisasmError::InvalidArgument("path must not be empty".into()));
+        return Err(DisasmError::InvalidArgument(
+            "path must not be empty".into(),
+        ));
     }
     if raw.bytes().any(|b| b == 0 || b == 0x1b || b < 0x20) {
         return Err(DisasmError::WorkspaceViolation(
@@ -579,7 +589,9 @@ pub fn resolve_workspace_output_db_path(
             Component::CurDir => {}
             Component::Normal(seg) => normalized.push(seg),
             Component::ParentDir => {
-                if !normalized.pop() || ( !raw_path.is_absolute() && !normalized.starts_with(&ws_canon) ) {
+                if !normalized.pop()
+                    || (!raw_path.is_absolute() && !normalized.starts_with(&ws_canon))
+                {
                     return Err(DisasmError::WorkspaceViolation(format!(
                         "output_db path `{raw_output_db}` escapes authorized workspace `{}`",
                         ws_canon.display()
@@ -617,14 +629,14 @@ pub fn resolve_workspace_output_db_path(
             missing_tail.push(name.to_os_string());
         }
         existing_ancestor = existing_ancestor.parent().ok_or_else(|| {
-            DisasmError::WorkspaceViolation("output_db has no valid ancestor inside workspace".into())
+            DisasmError::WorkspaceViolation(
+                "output_db has no valid ancestor inside workspace".into(),
+            )
         })?;
     }
 
     let canon_ancestor = std::fs::canonicalize(existing_ancestor).map_err(|e| {
-        DisasmError::WorkspaceViolation(format!(
-            "failed to canonicalize output_db ancestor: {e}"
-        ))
+        DisasmError::WorkspaceViolation(format!("failed to canonicalize output_db ancestor: {e}"))
     })?;
     if !canon_ancestor.starts_with(&ws_canon) {
         return Err(DisasmError::WorkspaceViolation(format!(
@@ -749,9 +761,10 @@ fn evaluate_native_script(
                 .unwrap_or(serde_json::Value::Object(Default::default()));
             last_result = snapshot;
         } else if line == "summary" {
-            let info_q = entry
-                .db
-                .query_readonly_with_timeout("SELECT key, value FROM binary_info ORDER BY key", timeout)?;
+            let info_q = entry.db.query_readonly_with_timeout(
+                "SELECT key, value FROM binary_info ORDER BY key",
+                timeout,
+            )?;
             let fn_q = entry
                 .db
                 .query_readonly_with_timeout("SELECT COUNT(*) AS count FROM functions", timeout)?;
@@ -768,10 +781,7 @@ fn evaluate_native_script(
                 "function_count": fn_count,
                 "info": info_q.rows,
             });
-            stdout_lines.push(format!(
-                "target={} functions={}",
-                entry.info.id, fn_count
-            ));
+            stdout_lines.push(format!("target={} functions={}", entry.info.id, fn_count));
         } else if let Some(sql) = line.strip_prefix("sql ") {
             let qr = entry.db.query_readonly_with_timeout(sql, timeout)?;
             stdout_lines.push(format!("{} rows", qr.rows.len()));
@@ -917,10 +927,7 @@ impl DisasmTool {
         &self.config
     }
 
-    fn open_native_target(
-        &self,
-        input: &DisasmInput,
-    ) -> Result<DisassemblerTarget, DisasmError> {
+    fn open_native_target(&self, input: &DisasmInput) -> Result<DisassemblerTarget, DisasmError> {
         let raw_file = input.file.as_deref().expect("validated non-empty file");
         let resolved_input = resolve_workspace_input_path(&self.config.workspace_dir, raw_file)?;
         let resolved_output_db = match &input.output_db {
@@ -963,9 +970,10 @@ impl DisasmTool {
         let target_id = format!("native-{seq}");
 
         let (mut target_info, sql_db) = if bytes.starts_with(b"SQLite format 3\0") {
-            let db =
-                SqlAnalysisDb::from_existing_sqlite_db(&resolved_input, resolved_output_db)?;
-            let db_path_str = db.output_db_path().map(|p| p.to_string_lossy().into_owned());
+            let db = SqlAnalysisDb::from_existing_sqlite_db(&resolved_input, resolved_output_db)?;
+            let db_path_str = db
+                .output_db_path()
+                .map(|p| p.to_string_lossy().into_owned());
             let info = DisassemblerTarget {
                 id: target_id.clone(),
                 backend: DisasmBackendKind::NativeBinary.id().to_owned(),
@@ -989,9 +997,10 @@ impl DisasmTool {
         } else {
             let analysis = analyze_binary_bytes(&bytes)?;
             let input_display = resolved_input.to_string_lossy().into_owned();
-            let db =
-                SqlAnalysisDb::from_analysis(&input_display, &analysis, resolved_output_db)?;
-            let db_path_str = db.output_db_path().map(|p| p.to_string_lossy().into_owned());
+            let db = SqlAnalysisDb::from_analysis(&input_display, &analysis, resolved_output_db)?;
+            let db_path_str = db
+                .output_db_path()
+                .map(|p| p.to_string_lossy().into_owned());
 
             let mut metadata = BTreeMap::new();
             metadata.insert(
@@ -1203,8 +1212,8 @@ impl Tool for DisasmTool {
             ));
         }
 
-        let input: DisasmInput =
-            serde_json::from_value(invocation.arguments_json.clone()).map_err(|e| {
+        let input: DisasmInput = serde_json::from_value(invocation.arguments_json.clone())
+            .map_err(|e| {
                 SdkError::InvalidArgument(format!("invalid disasm tool arguments: {e}"))
             })?;
 
@@ -1228,7 +1237,12 @@ impl Tool for DisasmTool {
             });
         }
 
-        let backend = match input.backend.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let backend = match input
+            .backend
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(raw) => DisasmBackendKind::parse(raw)?,
             None => self.config.default_backend,
         };
@@ -1550,10 +1564,10 @@ impl DisasmTool {
                 {
                     let mut guard = self.registry.lock().expect("registry mutex not poisoned");
                     if guard.native_targets.remove(target_id).is_none() {
-                        return Err(
-                            DisasmError::NotFound(format!("unknown native target `{target_id}`"))
-                                .into(),
-                        );
+                        return Err(DisasmError::NotFound(format!(
+                            "unknown native target `{target_id}`"
+                        ))
+                        .into());
                     }
                 }
                 let text = format!("Closed disassembler target {target_id}.");
@@ -1615,14 +1629,7 @@ impl DisasmTool {
                     None => None,
                 };
                 let owner_session_id = if input.stateful == Some(true) {
-                    Some(
-                        input
-                            .session_id
-                            .as_deref()
-                            .unwrap()
-                            .trim()
-                            .to_owned(),
-                    )
+                    Some(input.session_id.as_deref().unwrap().trim().to_owned())
                 } else {
                     None
                 };

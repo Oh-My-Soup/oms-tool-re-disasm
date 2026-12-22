@@ -2,20 +2,29 @@
 //! (`sections`, `symbols`, `functions`, `instructions`, `strings`, `xrefs`, `comments`,
 //! `function_renames`) for `oms-tool-re-disasm` (RFC-0001 v5 §4.3, Phase 3).
 
-use crate::native_analyzer::BinaryAnalysis;
-use crate::types::{
-    DisasmError, DisassemblerQueryResult, SqlAccessKind, DEFAULT_MAX_QUERY_ROWS,
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
-use rusqlite::config::DbConfig;
-use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-use rusqlite::limits::Limit;
-use rusqlite::types::ValueRef;
-use rusqlite::{params, Connection, ErrorCode};
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+
+use rusqlite::{
+    Connection, ErrorCode,
+    config::DbConfig,
+    hooks::{AuthAction, AuthContext, Authorization},
+    limits::Limit,
+    params,
+    types::ValueRef,
+};
+
+use crate::{
+    native_analyzer::BinaryAnalysis,
+    types::{DEFAULT_MAX_QUERY_ROWS, DisasmError, DisassemblerQueryResult, SqlAccessKind},
+};
 
 /// Maximum string/blob/row size enforced via `SQLITE_LIMIT_LENGTH` (4 MiB).
 pub const SQLITE_MAX_LENGTH_BYTES: i32 = 4 * 1024 * 1024;
@@ -339,9 +348,9 @@ pub fn classify_and_validate_sql(sql: &str) -> Result<SqlAccessKind, DisasmError
                 }
             }
             if first == "WITH"
-                && !tokens.iter().any(|t| {
-                    matches!(t, SqlToken::Word(w) if w.eq_ignore_ascii_case("SELECT"))
-                })
+                && !tokens
+                    .iter()
+                    .any(|t| matches!(t, SqlToken::Word(w) if w.eq_ignore_ascii_case("SELECT")))
             {
                 return Err(DisasmError::SqlPolicyViolation(
                     "WITH common table expression must terminate in a SELECT query".to_owned(),
@@ -1027,7 +1036,9 @@ fn run_readonly_select_raw(
                 ValueRef::Text(bytes) => {
                     serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned())
                 }
-                ValueRef::Blob(bytes) => serde_json::Value::String(format!("0x{}", hex::encode(bytes))),
+                ValueRef::Blob(bytes) => {
+                    serde_json::Value::String(format!("0x{}", hex::encode(bytes)))
+                }
             };
             map.insert(col_name.clone(), json_val);
         }

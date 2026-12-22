@@ -3,19 +3,27 @@
 //! [`oms_contracts::CapabilitySpec::ProcessSpawn`] and
 //! [`oms_contracts::CapabilitySpec::NetworkConnect`] capabilities (RFC-0001 v5 §4.3, Phase 3).
 
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use oms_contracts::CapabilitySpec;
+use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpStream,
+};
+
 use crate::types::{
     DisasmBackendKind, DisasmError, DisassemblerExecutionResult, DisassemblerQueryResult,
     DisassemblerTarget,
 };
-use async_trait::async_trait;
-use oms_contracts::CapabilitySpec;
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 
 /// Maximum NDJSON response line bytes accepted from an external headless bridge worker (4 MiB).
 pub const MAX_BRIDGE_FRAME_BYTES: usize = 4 * 1024 * 1024;

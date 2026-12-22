@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, BranchId, CapabilitySpec, ConnectionEpoch, ContentBlock, ContractSlot,
@@ -11,20 +13,16 @@ use oms_contracts::{
     ToolInvocation, TrustClass, TurnId,
 };
 use oms_sdk::{
-    default_handshake_info, CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse,
-    HostFsReadRequest, HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool,
-    ToolExecutionContext,
+    CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
+    HostFsReadResponse, ProgressReporter, RpcToolClient, SdkError, Tool, ToolExecutionContext,
+    default_handshake_info,
 };
 use oms_tool_re_disasm::{
-    analyze_disasm_action, module_manifest_toml, DisasmAction, DisasmInput, DisasmTool,
-    DisasmToolConfig, ExternalDisasmBridge, MockExternalBridgeTransport,
-    DISASM_SCRIPT_EXEC_HANDLE, DISASM_TOOL_ID, IDA_WORKER_HANDLE, MODULE_ID,
+    DISASM_SCRIPT_EXEC_HANDLE, DISASM_TOOL_ID, DisasmAction, DisasmInput, DisasmTool,
+    DisasmToolConfig, ExternalDisasmBridge, IDA_WORKER_HANDLE, MODULE_ID,
+    MockExternalBridgeTransport, analyze_disasm_action, module_manifest_toml,
 };
 use oms_wire::{WireDeadlines, WireLimits};
-use std::path::PathBuf;
-use std::process::Stdio;
-use std::sync::Arc;
-use std::time::Duration;
 
 struct NoopHostProxy;
 
@@ -426,10 +424,7 @@ async fn manifest_descriptor_and_backends_action_validate() {
         .expect("backends action must succeed");
     assert!(!out.is_error);
     let backends = out.details_json["backends"].as_array().unwrap();
-    let ids: Vec<&str> = backends
-        .iter()
-        .map(|b| b["id"].as_str().unwrap())
-        .collect();
+    let ids: Vec<&str> = backends.iter().map(|b| b["id"].as_str().unwrap()).collect();
     assert_eq!(ids, vec!["native-binary", "ida", "ghidra", "binaryninja"]);
 }
 
@@ -576,7 +571,10 @@ async fn elf64_x86_64_open_sql_query_annotate_comments_and_save_output_db() {
     // 7. Save to output_db, close target, and verify persisted SQLite database on disk
     let save_out = tool
         .execute(
-            make_invocation(16, serde_json::json!({ "action": "save", "target": target_id })),
+            make_invocation(
+                16,
+                serde_json::json!({ "action": "save", "target": target_id }),
+            ),
             make_ctx(16),
         )
         .await
@@ -584,7 +582,10 @@ async fn elf64_x86_64_open_sql_query_annotate_comments_and_save_output_db() {
     assert_eq!(save_out.details_json["execution"]["result"]["saved"], true);
 
     tool.execute(
-        make_invocation(17, serde_json::json!({ "action": "close", "target": target_id })),
+        make_invocation(
+            17,
+            serde_json::json!({ "action": "close", "target": target_id }),
+        ),
         make_ctx(17),
     )
     .await
@@ -614,13 +615,19 @@ async fn pe32_plus_and_macho64_identification_and_disassembly() {
     // PE32+
     let pe_open = tool
         .execute(
-            make_invocation(20, serde_json::json!({ "action": "open", "file": "app.exe" })),
+            make_invocation(
+                20,
+                serde_json::json!({ "action": "open", "file": "app.exe" }),
+            ),
             make_ctx(20),
         )
         .await
         .expect("open PE32+ must succeed");
     let pe_target = pe_open.details_json["target"].as_str().unwrap();
-    assert_eq!(pe_open.details_json["opened"]["metadata"]["format"], "PE32+");
+    assert_eq!(
+        pe_open.details_json["opened"]["metadata"]["format"],
+        "PE32+"
+    );
     assert_eq!(pe_open.details_json["opened"]["processor"], "x86_64");
 
     let pe_str = tool
@@ -645,7 +652,10 @@ async fn pe32_plus_and_macho64_identification_and_disassembly() {
     // Mach-O 64
     let mo_open = tool
         .execute(
-            make_invocation(22, serde_json::json!({ "action": "open", "file": "app.macho" })),
+            make_invocation(
+                22,
+                serde_json::json!({ "action": "open", "file": "app.macho" }),
+            ),
             make_ctx(22),
         )
         .await
@@ -680,12 +690,19 @@ async fn pe32_plus_and_macho64_identification_and_disassembly() {
 #[tokio::test]
 async fn sql_safety_policy_rejects_attach_drop_pragma_and_schema_tampering_fail_closed() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    std::fs::write(tmp.path().join("sample.elf"), build_synthetic_elf64_x86_64()).unwrap();
+    std::fs::write(
+        tmp.path().join("sample.elf"),
+        build_synthetic_elf64_x86_64(),
+    )
+    .unwrap();
     let tool = DisasmTool::new(DisasmToolConfig::new(tmp.path()));
 
     let open_out = tool
         .execute(
-            make_invocation(30, serde_json::json!({ "action": "open", "file": "sample.elf" })),
+            make_invocation(
+                30,
+                serde_json::json!({ "action": "open", "file": "sample.elf" }),
+            ),
             make_ctx(30),
         )
         .await
@@ -749,7 +766,11 @@ async fn sql_safety_policy_rejects_attach_drop_pragma_and_schema_tampering_fail_
 #[tokio::test]
 async fn stateful_session_ownership_fencing_blocks_foreign_allows_takeover_and_releases() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    std::fs::write(tmp.path().join("sample.elf"), build_synthetic_elf64_x86_64()).unwrap();
+    std::fs::write(
+        tmp.path().join("sample.elf"),
+        build_synthetic_elf64_x86_64(),
+    )
+    .unwrap();
     let tool = DisasmTool::new(DisasmToolConfig::new(tmp.path()));
 
     // 1. Open and claim target with stateful=true, session_id="agent-A"
@@ -913,7 +934,10 @@ async fn stateful_session_ownership_fencing_blocks_foreign_allows_takeover_and_r
         )
         .await
         .unwrap();
-    assert_eq!(get_b.details_json["execution"]["result"], serde_json::Value::Null);
+    assert_eq!(
+        get_b.details_json["execution"]["result"],
+        serde_json::Value::Null
+    );
 
     // 6. `reset` with `release = true` clears ownership completely
     let release_out = tool
@@ -960,13 +984,15 @@ async fn stateful_session_ownership_fencing_blocks_foreign_allows_takeover_and_r
 #[tokio::test]
 async fn script_exec_and_external_headless_bridge_enforce_capabilities_fail_closed() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    std::fs::write(tmp.path().join("sample.elf"), build_synthetic_elf64_x86_64()).unwrap();
+    std::fs::write(
+        tmp.path().join("sample.elf"),
+        build_synthetic_elf64_x86_64(),
+    )
+    .unwrap();
 
     let mock_transport = Arc::new(MockExternalBridgeTransport::new());
     let bridge = Arc::new(ExternalDisasmBridge::new(mock_transport.clone()));
-    let tool = DisasmTool::new(
-        DisasmToolConfig::new(tmp.path()).with_external_bridge(bridge),
-    );
+    let tool = DisasmTool::new(DisasmToolConfig::new(tmp.path()).with_external_bridge(bridge));
 
     // Verify `analyze_disasm_action` classifies `execute` as Critical + Exec
     let exec_input: DisasmInput = serde_json::from_value(serde_json::json!({
@@ -983,7 +1009,10 @@ async fn script_exec_and_external_headless_bridge_enforce_capabilities_fail_clos
 
     let opened = tool
         .execute(
-            make_invocation(80, serde_json::json!({ "action": "open", "file": "sample.elf" })),
+            make_invocation(
+                80,
+                serde_json::json!({ "action": "open", "file": "sample.elf" }),
+            ),
             make_ctx(80),
         )
         .await
@@ -1107,7 +1136,9 @@ async fn workspace_confinement_rejects_outside_paths_traversal_and_symlinks() {
                 make_ctx(90),
             )
             .await
-            .expect_err(&format!("outside-workspace file `{bad_file}` must fail closed"));
+            .expect_err(&format!(
+                "outside-workspace file `{bad_file}` must fail closed"
+            ));
         assert!(
             matches!(err, SdkError::CapabilityDenied(_)),
             "expected CapabilityDenied for `{bad_file}`, got {err:?}"
@@ -1135,7 +1166,11 @@ async fn workspace_confinement_rejects_outside_paths_traversal_and_symlinks() {
 #[tokio::test]
 async fn confined_protobuf_stdio_rpc_server_roundtrip() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    std::fs::write(tmp.path().join("rpc_target.elf"), build_synthetic_elf64_x86_64()).unwrap();
+    std::fs::write(
+        tmp.path().join("rpc_target.elf"),
+        build_synthetic_elf64_x86_64(),
+    )
+    .unwrap();
 
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_oms-tool-re-disasm"));
     let mut child = tokio::process::Command::new(&bin)
@@ -1239,10 +1274,12 @@ async fn confined_protobuf_stdio_rpc_server_roundtrip() {
 async fn h3_tcp_bridge_bounds_unterminated_stream_before_oom() {
     use oms_tool_re_disasm::{
         BridgeRpcRequest, DisasmBackendKind, DisasmError, ExternalBridgeTransport,
-        TcpNdjsonBridgeTransport, MAX_BRIDGE_FRAME_BYTES,
+        MAX_BRIDGE_FRAME_BYTES, TcpNdjsonBridgeTransport,
     };
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -1270,12 +1307,7 @@ async fn h3_tcp_bridge_bounds_unterminated_stream_before_oom() {
     });
 
     let transport = TcpNdjsonBridgeTransport;
-    let req = BridgeRpcRequest::new(
-        1,
-        DisasmBackendKind::Ghidra,
-        "list",
-        serde_json::json!({}),
-    );
+    let req = BridgeRpcRequest::new(1, DisasmBackendKind::Ghidra, "list", serde_json::json!({}));
     let endpoint = format!("tcp://127.0.0.1:{}", addr.port());
     let err = transport
         .send_rpc(Some(&endpoint), req, Duration::from_secs(5))
@@ -1293,17 +1325,16 @@ async fn h3_tcp_bridge_bounds_unterminated_stream_before_oom() {
 async fn h4_stored_external_endpoint_enforces_network_connect_on_followup_calls() {
     use oms_contracts::{NetworkProtocol, RedirectPolicy, ResourceHandleId};
     use oms_tool_re_disasm::{
-        ExternalDisasmBridge, MockExternalBridgeTransport, GHIDRA_WORKER_HANDLE,
+        ExternalDisasmBridge, GHIDRA_WORKER_HANDLE, MockExternalBridgeTransport,
     };
 
     let tmp = tempfile::tempdir().expect("tempdir");
     std::fs::write(tmp.path().join("bin.elf"), build_synthetic_elf64_x86_64()).unwrap();
 
     let mock_transport = Arc::new(MockExternalBridgeTransport::new());
-    let cfg = DisasmToolConfig::new(tmp.path())
-        .with_external_bridge(Arc::new(ExternalDisasmBridge::new(
-            Arc::clone(&mock_transport) as _,
-        )));
+    let cfg = DisasmToolConfig::new(tmp.path()).with_external_bridge(Arc::new(
+        ExternalDisasmBridge::new(Arc::clone(&mock_transport) as _),
+    ));
     let tool = DisasmTool::new(cfg);
 
     let ep = "tcp://127.0.0.1:19999";
@@ -1382,8 +1413,8 @@ async fn h4_stored_external_endpoint_enforces_network_connect_on_followup_calls(
 #[tokio::test]
 async fn h5_sqlite_zeroblob_limit_recursive_cte_timeout_preplanted_trigger_and_file_size_cap() {
     use oms_tool_re_disasm::{
-        analyze_binary_bytes, classify_and_validate_sql, DisasmError, SqlAnalysisDb,
-        MAX_INPUT_BINARY_BYTES,
+        DisasmError, MAX_INPUT_BINARY_BYTES, SqlAnalysisDb, analyze_binary_bytes,
+        classify_and_validate_sql,
     };
 
     let analysis = analyze_binary_bytes(&build_synthetic_elf64_x86_64()).expect("analyze ELF");
@@ -1401,8 +1432,7 @@ async fn h5_sqlite_zeroblob_limit_recursive_cte_timeout_preplanted_trigger_and_f
     );
 
     // 2. Infinite `WITH RECURSIVE` CTE terminated cleanly by progress_handler timeout
-    let inf_sql =
-        "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt) SELECT count(*) FROM cnt";
+    let inf_sql = "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt) SELECT count(*) FROM cnt";
     let inf_access = classify_and_validate_sql(inf_sql).expect("valid recursive SELECT");
     let start = std::time::Instant::now();
     let inf_err = db
@@ -1423,12 +1453,9 @@ async fn h5_sqlite_zeroblob_limit_recursive_cte_timeout_preplanted_trigger_and_f
     let tmp = tempfile::tempdir().expect("tempdir");
     let poisoned_db_path = tmp.path().join("poisoned.sqlite");
     {
-        let mut init_db = SqlAnalysisDb::from_analysis(
-            "poison.elf",
-            &analysis,
-            Some(poisoned_db_path.clone()),
-        )
-        .expect("create initial db");
+        let mut init_db =
+            SqlAnalysisDb::from_analysis("poison.elf", &analysis, Some(poisoned_db_path.clone()))
+                .expect("create initial db");
         init_db.save(&poisoned_db_path).expect("save");
     }
     // Adversarially plant a trigger that deletes `functions` whenever a row is inserted into `comments`!

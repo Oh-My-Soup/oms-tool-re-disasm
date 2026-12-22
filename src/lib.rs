@@ -24,36 +24,34 @@ pub mod sql_store;
 pub mod tool;
 pub mod types;
 
+use std::sync::Arc;
+
 pub use external_bridge::{
-    verify_external_bridge_capabilities, BridgeRpcError, BridgeRpcRequest, BridgeRpcResponse,
-    ExternalBridgeTransport, ExternalDisasmBridge, MockExternalBridgeTransport,
-    TcpNdjsonBridgeTransport, MAX_BRIDGE_FRAME_BYTES,
+    BridgeRpcError, BridgeRpcRequest, BridgeRpcResponse, ExternalBridgeTransport,
+    ExternalDisasmBridge, MAX_BRIDGE_FRAME_BYTES, MockExternalBridgeTransport,
+    TcpNdjsonBridgeTransport, verify_external_bridge_capabilities,
 };
 pub use native_analyzer::{
-    analyze_binary_bytes, AnalyzedFunction, AnalyzedInstruction, AnalyzedSection, AnalyzedString,
-    AnalyzedSymbol, AnalyzedXref, BinaryAnalysis, BinaryFormat, Endian, MAX_DECODED_INSTRUCTIONS,
-    MAX_EXTRACTED_STRINGS, MIN_EXTRACTED_STRING_LEN,
+    AnalyzedFunction, AnalyzedInstruction, AnalyzedSection, AnalyzedString, AnalyzedSymbol,
+    AnalyzedXref, BinaryAnalysis, BinaryFormat, Endian, MAX_DECODED_INSTRUCTIONS,
+    MAX_EXTRACTED_STRINGS, MIN_EXTRACTED_STRING_LEN, analyze_binary_bytes,
 };
+use oms_contracts::{ConnectionEpoch, ContractSlot, TrustClass};
 pub use oms_sdk::Tool as ToolExecutor;
-pub use sql_store::{classify_and_validate_sql, SqlAnalysisDb, WRITABLE_ANNOTATION_TABLES};
+use oms_sdk::{RpcToolServer, SdkError, default_handshake_info};
+use oms_wire::{WireLimits, proto::HandshakeInfo};
+pub use sql_store::{SqlAnalysisDb, WRITABLE_ANNOTATION_TABLES, classify_and_validate_sql};
 pub use tool::{
-    analyze_disasm_action, list_disassembler_backends, resolve_workspace_input_path,
-    resolve_workspace_output_db_path, DisasmTool, DisasmToolConfig, MAX_INPUT_BINARY_BYTES,
+    DisasmTool, DisasmToolConfig, MAX_INPUT_BINARY_BYTES, analyze_disasm_action,
+    list_disassembler_backends, resolve_workspace_input_path, resolve_workspace_output_db_path,
 };
 pub use types::{
-    BackendSummary, DisasmAction, DisasmActionAnalysis, DisasmBackendKind, DisasmError,
-    DisasmInput, DisassemblerAdapterCapabilities, DisassemblerExecutionResult,
-    DisassemblerQueryResult, DisassemblerTarget, SqlAccessKind, BINJA_WORKER_HANDLE,
-    DEFAULT_MAX_QUERY_ROWS, DEFAULT_TIMEOUT_SECS, DISASM_SCRIPT_EXEC_HANDLE, DISASM_TOOL_ID,
-    GHIDRA_WORKER_HANDLE, IDA_WORKER_HANDLE, MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS,
-    WORKSPACE_ROOT_HANDLE,
+    BINJA_WORKER_HANDLE, BackendSummary, DEFAULT_MAX_QUERY_ROWS, DEFAULT_TIMEOUT_SECS,
+    DISASM_SCRIPT_EXEC_HANDLE, DISASM_TOOL_ID, DisasmAction, DisasmActionAnalysis,
+    DisasmBackendKind, DisasmError, DisasmInput, DisassemblerAdapterCapabilities,
+    DisassemblerExecutionResult, DisassemblerQueryResult, DisassemblerTarget, GHIDRA_WORKER_HANDLE,
+    IDA_WORKER_HANDLE, MAX_TIMEOUT_SECS, MIN_TIMEOUT_SECS, SqlAccessKind, WORKSPACE_ROOT_HANDLE,
 };
-
-use oms_contracts::{ConnectionEpoch, ContractSlot, TrustClass};
-use oms_sdk::{default_handshake_info, RpcToolServer, SdkError};
-use oms_wire::proto::HandshakeInfo;
-use oms_wire::WireLimits;
-use std::sync::Arc;
 
 /// Canonical OMS module identifier advertised in `oms-module.toml` and RPC `Hello`.
 pub const MODULE_ID: &str = "oms/tool-re-disasm";
