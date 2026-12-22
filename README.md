@@ -1,6 +1,6 @@
 # oms-tool-re-disasm
 
-Binary analysis and disassembly tool for [OMS](https://github.com/Oh-My-Soup/oms-next). It analyzes ELF64, PE32+ and Mach-O 64 files and lets you query and annotate the results with SQL.
+Binary analysis and disassembly tool for [OMS](https://github.com/Oh-My-Soup/oms-next). It analyzes ELF64, PE32+ and Mach-O 64 files and lets you query and annotate the results with SQL. All three formats work on Linux, macOS and Windows.
 
 ## Use
 
@@ -23,7 +23,7 @@ The default backend, `native-binary`, is built in and needs no external program.
 
 ## Development
 
-Requires Rust 1.100.1. Clone `oms-contracts` next to this repo.
+Requires Rust 1.100.1. Clone `oms-contracts` and `oms-platform` next to this repo.
 
 ```bash
 cargo test

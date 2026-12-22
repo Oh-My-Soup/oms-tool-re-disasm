@@ -1332,8 +1332,8 @@ async fn workspace_confinement_rejects_outside_paths_traversal_and_symlinks() {
     let inside_bin = workspace.join("inside.elf");
     std::fs::write(&inside_bin, build_synthetic_elf64_x86_64()).unwrap();
 
-    let escaping_symlink = workspace.join("escape_link.elf");
-    std::os::unix::fs::symlink(&outside_bin, &escaping_symlink).unwrap();
+    #[cfg(unix)] // Making a link needs a privilege on Windows.
+    std::os::unix::fs::symlink(&outside_bin, workspace.join("escape_link.elf")).unwrap();
 
     let tool = DisasmTool::new(DisasmToolConfig::new(&workspace));
 
@@ -1341,6 +1341,7 @@ async fn workspace_confinement_rejects_outside_paths_traversal_and_symlinks() {
         outside_bin.to_str().unwrap(),
         "../outside_secret.elf",
         "/etc/passwd",
+        #[cfg(unix)]
         "escape_link.elf",
     ] {
         let err = tool
@@ -1380,6 +1381,48 @@ async fn workspace_confinement_rejects_outside_paths_traversal_and_symlinks() {
         .await
         .expect_err("outside-workspace output_db must fail closed");
     assert!(matches!(bad_db_err, SdkError::CapabilityDenied(_)));
+}
+
+#[test]
+fn an_absolute_output_db_can_use_any_spelling_of_the_workspace() {
+    use oms_tool_re_disasm::resolve_workspace_output_db_path;
+
+    let outer = tempfile::tempdir().expect("outer tempdir");
+    let workspace = outer.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let resolved = resolve_workspace_output_db_path(&workspace, "out/new.sqlite").unwrap();
+    assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
+
+    #[cfg(windows)]
+    let spelling = workspace.clone();
+    #[cfg(unix)] // As `/tmp` on macOS. Making a link needs a privilege on Windows.
+    let spelling = {
+        let link = outer.path().join("link");
+        std::os::unix::fs::symlink(&workspace, &link).unwrap();
+        link
+    };
+    for root in [&workspace, &spelling] {
+        let absolute = spelling.join("out/new.sqlite");
+        assert_eq!(
+            resolve_workspace_output_db_path(root, absolute.to_str().unwrap()).unwrap(),
+            resolved
+        );
+    }
+
+    let outside = outer.path().join("new.sqlite");
+    for wrong in [
+        outside.to_str().unwrap(),
+        "../new.sqlite",
+        #[cfg(windows)]
+        "C:new.sqlite",
+        #[cfg(windows)]
+        r"\new.sqlite",
+    ] {
+        assert!(
+            resolve_workspace_output_db_path(&workspace, wrong).is_err(),
+            "{wrong}"
+        );
+    }
 }
 
 #[tokio::test]

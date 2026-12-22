@@ -11,6 +11,8 @@ description = "Binary analysis and disassembly tool for OMS"
 async-trait = "0.1"
 hex = "0.4"
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-platform-fs-safe = { path = "../oms-platform/crates/oms-platform-fs-safe" }
+oms-platform-user = { path = "../oms-platform/crates/oms-platform-user" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 oms-wire = { path = "../oms-contracts/crates/oms-wire" }
 rusqlite = { version = "0.32", features = ["bundled", "hooks", "limits"] }

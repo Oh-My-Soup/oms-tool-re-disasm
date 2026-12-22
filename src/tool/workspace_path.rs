@@ -3,6 +3,8 @@
 use std::path::{Component, Path, PathBuf};
 
 use oms_contracts::RelativeResourcePath;
+use oms_platform_fs_safe::slash_text;
+use oms_platform_user::canonicalize;
 
 use crate::types::DisasmError;
 
@@ -13,7 +15,7 @@ pub(super) fn canonical_workspace_root(workspace_dir: &Path) -> Result<PathBuf, 
             workspace_dir.display()
         )));
     }
-    std::fs::canonicalize(workspace_dir).map_err(|error| {
+    canonicalize(workspace_dir).map_err(|error| {
         DisasmError::WorkspaceViolation(format!(
             "failed to canonicalize workspace_dir `{}`: {error}",
             workspace_dir.display()
@@ -49,7 +51,7 @@ impl WorkspaceNames {
     pub(super) fn new(workspace_dir: &Path) -> Self {
         Self {
             configured: workspace_dir.to_path_buf(),
-            canonical: std::fs::canonicalize(workspace_dir).ok(),
+            canonical: canonicalize(workspace_dir).ok(),
         }
     }
 
@@ -84,7 +86,7 @@ impl WorkspaceNames {
         } else {
             &path
         };
-        RelativeResourcePath::parse(relative.to_str().ok_or_else(outside)?)
+        RelativeResourcePath::parse(slash_text(relative).ok_or_else(outside)?)
             .map_err(|error| DisasmError::WorkspaceViolation(error.to_string()))
     }
 }
@@ -105,7 +107,7 @@ pub fn resolve_workspace_input_path(
         }
     };
 
-    let resolved = std::fs::canonicalize(&candidate).map_err(|error| {
+    let resolved = canonicalize(&candidate).map_err(|error| {
         // Distinguish outside-workspace escape attempts from missing workspace files.
         if !candidate.starts_with(&ws_canon)
             || Path::new(raw_file)
@@ -144,43 +146,36 @@ pub fn resolve_workspace_output_db_path(
 ) -> Result<PathBuf, DisasmError> {
     validate_path_chars(raw_output_db)?;
     let ws_canon = canonical_workspace_root(workspace_dir)?;
-    let raw_path = Path::new(raw_output_db);
+    let outside = || {
+        DisasmError::WorkspaceViolation(format!(
+            "output_db path `{raw_output_db}` is outside authorized workspace `{}`",
+            ws_canon.display()
+        ))
+    };
 
     // Lexically normalize while forbidding climbing above workspace root.
-    let mut normalized = if raw_path.is_absolute() {
+    let is_absolute = Path::new(raw_output_db).is_absolute();
+    let mut normalized = if is_absolute {
         PathBuf::new()
     } else {
         ws_canon.clone()
     };
-
-    for comp in raw_path.components() {
+    for comp in Path::new(raw_output_db).components() {
         match comp {
-            Component::RootDir => normalized.push("/"),
             Component::CurDir => {}
             Component::Normal(seg) => normalized.push(seg),
             Component::ParentDir => {
-                if !normalized.pop()
-                    || (!raw_path.is_absolute() && !normalized.starts_with(&ws_canon))
-                {
+                if !normalized.pop() || (!is_absolute && !normalized.starts_with(&ws_canon)) {
                     return Err(DisasmError::WorkspaceViolation(format!(
                         "output_db path `{raw_output_db}` escapes authorized workspace `{}`",
                         ws_canon.display()
                     )));
                 }
             }
-            Component::Prefix(_) => {
-                return Err(DisasmError::WorkspaceViolation(
-                    "unsupported path prefix in output_db".to_owned(),
-                ));
-            }
+            Component::RootDir | Component::Prefix(_) if is_absolute => normalized.push(comp),
+            // On Windows, `C:x` and `\x` depend on the current drive.
+            Component::RootDir | Component::Prefix(_) => return Err(outside()),
         }
-    }
-
-    if !normalized.starts_with(&ws_canon) {
-        return Err(DisasmError::WorkspaceViolation(format!(
-            "output_db path `{raw_output_db}` is outside authorized workspace `{}`",
-            ws_canon.display()
-        )));
     }
 
     let file_name = normalized
@@ -191,7 +186,8 @@ pub fn resolve_workspace_output_db_path(
         .to_os_string();
     let parent = normalized.parent().unwrap_or(&ws_canon);
 
-    // Find the deepest existing ancestor to ensure no intermediate symlink escapes workspace.
+    // Resolve the deepest existing ancestor. An absolute path can use a link to the workspace, and
+    // an intermediate symlink must not escape it.
     let mut existing_ancestor = parent;
     let mut missing_tail = Vec::new();
     while !existing_ancestor.exists() {
@@ -205,12 +201,15 @@ pub fn resolve_workspace_output_db_path(
         })?;
     }
 
-    let canon_ancestor = std::fs::canonicalize(existing_ancestor).map_err(|error| {
+    let canon_ancestor = canonicalize(existing_ancestor).map_err(|error| {
         DisasmError::WorkspaceViolation(format!(
             "failed to canonicalize output_db ancestor: {error}"
         ))
     })?;
     if !canon_ancestor.starts_with(&ws_canon) {
+        if !normalized.starts_with(&ws_canon) {
+            return Err(outside());
+        }
         return Err(DisasmError::WorkspaceViolation(format!(
             "output_db ancestor `{}` escapes authorized workspace `{}`",
             canon_ancestor.display(),
@@ -231,7 +230,7 @@ pub fn resolve_workspace_output_db_path(
     let final_path = safe_parent.join(file_name);
     if let Ok(meta) = std::fs::symlink_metadata(&final_path) {
         if meta.file_type().is_symlink() {
-            let link_target = std::fs::canonicalize(&final_path).map_err(|error| {
+            let link_target = canonicalize(&final_path).map_err(|error| {
                 DisasmError::WorkspaceViolation(format!(
                     "dangling or unreadable symlink at output_db `{}`: {error}",
                     final_path.display()
