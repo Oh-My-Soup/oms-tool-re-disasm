@@ -12,7 +12,7 @@
 //!   (`comments`, `function_renames`), rejecting `ATTACH DATABASE`, `PRAGMA`, `DROP`, `ALTER`,
 //!   `LOAD_EXTENSION`, and multi-statement queries fail-closed.
 //! - Stateful session ownership fencing (`session_id`, `takeover`, `release`) rejects foreign
-//!   session interference fail-closed (`ForeignOwnerConflict`).
+//!   session interference, including `close`, fail-closed (`ForeignOwnerConflict`).
 //! - Workspace path confinement rejects binary inputs and `output_db` targets outside
 //!   `workspace_dir` (including `..` traversal and escaping symlinks).
 

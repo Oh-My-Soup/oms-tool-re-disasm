@@ -4,7 +4,15 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::let_underscore_must_use, reason = "test code")]
 
-use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use oms_contracts::{
@@ -19,9 +27,10 @@ use oms_sdk::{
     default_handshake_info,
 };
 use oms_tool_re_disasm::{
-    DISASM_SCRIPT_EXEC_HANDLE, DISASM_TOOL_ID, DisasmAction, DisasmInput, DisasmTool,
-    DisasmToolConfig, ExternalDisasmBridge, IDA_WORKER_HANDLE, MODULE_ID,
-    MockExternalBridgeTransport, analyze_disasm_action, module_manifest_toml,
+    BridgeRpcError, BridgeRpcRequest, BridgeRpcResponse, DISASM_SCRIPT_EXEC_HANDLE, DISASM_TOOL_ID,
+    DisasmAction, DisasmError, DisasmInput, DisasmTool, DisasmToolConfig, ExternalBridgeTransport,
+    ExternalDisasmBridge, IDA_WORKER_HANDLE, MODULE_ID, MockExternalBridgeTransport,
+    analyze_binary_bytes, analyze_disasm_action, module_manifest_toml,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 
@@ -691,6 +700,44 @@ async fn pe32_plus_and_macho64_identification_and_disassembly() {
     );
 }
 
+/// The PE format gives each section a `VirtualSize` (its real size) and a `SizeOfRawData` (its size
+/// in the file, rounded up to `FileAlignment`). When the raw size is larger, the bytes after
+/// `VirtualSize` are padding and not part of the section. When `VirtualSize` is zero, the loader
+/// uses `SizeOfRawData`. When it is larger, only `SizeOfRawData` bytes come from the file.
+#[test]
+fn pe_section_ends_at_virtual_size_when_the_file_pads_it() {
+    // `.text` holds 6 bytes of code, and the file has 0x20 bytes for it at 0x200..0x220.
+    let analyze_with_sizes = |virtual_size: u32, raw_size: u32| {
+        let mut pe = build_synthetic_pe32_plus();
+        let text_header = 0x108;
+        pe[text_header + 8..text_header + 12].copy_from_slice(&virtual_size.to_le_bytes());
+        pe[text_header + 16..text_header + 20].copy_from_slice(&raw_size.to_le_bytes());
+        analyze_binary_bytes(&pe).expect("synthetic PE32+ must parse")
+    };
+
+    let padded = analyze_with_sizes(6, 0x20);
+    assert_eq!(padded.sections[0].name, ".text");
+    assert_eq!(padded.sections[0].size, 6);
+    let mnemonics: Vec<&str> = padded
+        .instructions
+        .iter()
+        .map(|insn| insn.mnemonic.as_str())
+        .collect();
+    assert_eq!(mnemonics, ["push", "mov", "pop", "ret"]);
+    let start = padded
+        .functions
+        .iter()
+        .find(|func| func.name == "_start")
+        .expect("entry point function");
+    assert_eq!(start.size, 6);
+
+    let no_virtual_size = analyze_with_sizes(0, 0x20);
+    assert_eq!(no_virtual_size.sections[0].size, 0x20);
+
+    let zero_filled_tail = analyze_with_sizes(0x1000, 0x20);
+    assert_eq!(zero_filled_tail.sections[0].size, 0x20);
+}
+
 #[tokio::test]
 async fn sql_safety_policy_rejects_attach_drop_pragma_and_schema_tampering_fail_closed() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -862,6 +909,27 @@ async fn stateful_session_ownership_fencing_blocks_foreign_allows_takeover_and_r
         other => panic!("expected CapabilityDenied(ForeignOwnerConflict), got {other:?}"),
     }
 
+    // `close` destroys the namespace, so it needs the owner too.
+    for (call_id, args) in [
+        (
+            90,
+            serde_json::json!({ "action": "close", "target": target }),
+        ),
+        (
+            91,
+            serde_json::json!({ "action": "close", "target": target, "session_id": "agent-B" }),
+        ),
+    ] {
+        let foreign_close_err = tool
+            .execute(make_invocation(call_id, args), make_ctx(call_id))
+            .await
+            .expect_err("only the owner may close an owned target");
+        assert!(
+            matches!(&foreign_close_err, SdkError::CapabilityDenied(msg) if msg.contains("ForeignOwnerConflict")),
+            "got {foreign_close_err:?}"
+        );
+    }
+
     // Verify agent-A's variable is still intact after blocked foreign attempts!
     let get_a = tool
         .execute(
@@ -983,6 +1051,166 @@ async fn stateful_session_ownership_fencing_blocks_foreign_allows_takeover_and_r
         .await
         .expect("agent-C must be able to claim released target");
     assert_eq!(claim_c.details_json["execution"]["result"], "claimed-by-C");
+
+    // 7. The owner can close its target.
+    tool.execute(
+        make_invocation(
+            92,
+            serde_json::json!({ "action": "close", "target": target, "session_id": "agent-C" }),
+        ),
+        make_ctx(92),
+    )
+    .await
+    .expect("the owner may close its target");
+    let closed_query = tool
+        .execute(
+            make_invocation(
+                93,
+                serde_json::json!({
+                    "action": "query",
+                    "target": target,
+                    "sql": "SELECT name FROM functions"
+                }),
+            ),
+            make_ctx(93),
+        )
+        .await
+        .expect_err("a closed target is gone");
+    assert!(
+        matches!(closed_query, SdkError::NotFound(_)),
+        "got {closed_query:?}"
+    );
+}
+
+/// Bridge that answers like [`MockExternalBridgeTransport`], but can refuse to close targets.
+#[derive(Default)]
+struct RefusingCloseTransport {
+    inner: MockExternalBridgeTransport,
+    refuse_close: AtomicBool,
+}
+
+#[async_trait]
+impl ExternalBridgeTransport for RefusingCloseTransport {
+    async fn send_rpc(
+        &self,
+        endpoint: Option<&str>,
+        request: BridgeRpcRequest,
+        timeout: Duration,
+    ) -> Result<BridgeRpcResponse, DisasmError> {
+        let refused = request.method == "close" && self.refuse_close.load(Ordering::Relaxed);
+        let mut response = self.inner.send_rpc(endpoint, request, timeout).await?;
+        if refused {
+            response.result = None;
+            response.error = Some(BridgeRpcError {
+                code: -32000,
+                message: "database is busy".to_owned(),
+            });
+        }
+        Ok(response)
+    }
+}
+
+#[tokio::test]
+async fn external_target_keeps_its_owner_until_the_bridge_has_closed_it() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        tmp.path().join("sample.elf"),
+        build_synthetic_elf64_x86_64(),
+    )
+    .unwrap();
+    let transport = Arc::new(RefusingCloseTransport::default());
+    let bridge = Arc::new(ExternalDisasmBridge::new(Arc::clone(&transport) as _));
+    let tool = DisasmTool::new(DisasmToolConfig::new(tmp.path()).with_external_bridge(bridge));
+
+    let endpoint = "tcp://127.0.0.1:19998";
+    let caps = vec![
+        CapabilitySpec::NetworkConnect {
+            origin: endpoint.to_owned(),
+            protocol: NetworkProtocol::Tcp,
+            redirect_policy: RedirectPolicy::DenyAll,
+        },
+        script_exec_cap(),
+    ];
+    let run = |call_id: u64, args: serde_json::Value| {
+        tool.execute(
+            make_invocation_with_caps(call_id, args, caps.clone()),
+            make_ctx(call_id),
+        )
+    };
+    let close_as = |backend: &str, session: Option<&str>| {
+        let mut args = serde_json::json!({
+            "action": "close",
+            "backend": backend,
+            "endpoint": endpoint,
+            "target": "ida-1"
+        });
+        if let Some(session_id) = session {
+            args["session_id"] = serde_json::json!(session_id);
+        }
+        args
+    };
+    let sent_closes = || {
+        transport
+            .inner
+            .recorded_requests()
+            .iter()
+            .filter(|request| request.method == "close")
+            .count()
+    };
+    let is_conflict = |result: &Result<_, SdkError>| matches!(result, Err(SdkError::CapabilityDenied(msg)) if msg.contains("ForeignOwnerConflict"));
+
+    let opened = run(
+        300,
+        serde_json::json!({
+            "action": "open",
+            "backend": "ida",
+            "endpoint": endpoint,
+            "file": "sample.elf",
+            "stateful": true,
+            "session_id": "agent-A"
+        }),
+    )
+    .await
+    .expect("open through the bridge");
+    assert_eq!(opened.details_json["target"], "ida-1");
+
+    // Foreign callers are refused before the bridge hears about it, whichever backend they name.
+    for (call_id, args) in [
+        (301, close_as("ida", None)),
+        (302, close_as("ida", Some("agent-B"))),
+        (303, close_as("ghidra", None)),
+    ] {
+        let denied = run(call_id, args).await;
+        assert!(is_conflict(&denied), "call {call_id}: got {denied:?}");
+    }
+    assert_eq!(sent_closes(), 0);
+
+    // The bridge refuses to close, so the target is still open and still owned.
+    transport.refuse_close.store(true, Ordering::Relaxed);
+    run(304, close_as("ida", Some("agent-A")))
+        .await
+        .expect_err("the bridge error must be reported");
+    assert_eq!(sent_closes(), 1);
+    let foreign_execute = run(
+        305,
+        serde_json::json!({
+            "action": "execute",
+            "backend": "ida",
+            "target": "ida-1",
+            "code": "print(1)"
+        }),
+    )
+    .await;
+    assert!(is_conflict(&foreign_execute), "got {foreign_execute:?}");
+
+    transport.refuse_close.store(false, Ordering::Relaxed);
+    run(306, close_as("ida", Some("agent-A")))
+        .await
+        .expect("the owner may close its target");
+    // The record is gone, so nothing fences the id any more.
+    run(307, close_as("ida", None))
+        .await
+        .expect("an unowned target closes without a session");
 }
 
 #[tokio::test]

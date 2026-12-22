@@ -210,7 +210,9 @@ fn validate_action_parameters(params: &DisasmInput) -> Result<(), DisasmError> {
             params.action.as_str()
         )));
     }
-    if !supports_stateful && params.action != DisasmAction::Reset && params.session_id.is_some() {
+    let accepts_session_id =
+        supports_stateful || matches!(params.action, DisasmAction::Reset | DisasmAction::Close);
+    if !accepts_session_id && params.session_id.is_some() {
         return Err(DisasmError::InvalidArgument(format!(
             "`session_id` is not valid for {}",
             params.action.as_str()
@@ -1166,7 +1168,7 @@ impl Tool for DisasmTool {
                     },
                     "session_id": {
                         "type": "string",
-                        "description": "Stateful namespace owner session identifier."
+                        "description": "Stateful namespace owner session identifier. `execute` and `close` need it once a session owns the target."
                     },
                     "takeover": {
                         "type": "boolean",
@@ -1575,12 +1577,18 @@ impl DisasmTool {
                 let target_id = required_target(input)?;
                 {
                     let mut guard = self.lock_registry();
-                    if guard.native_targets.remove(target_id).is_none() {
-                        return Err(DisasmError::NotFound(format!(
-                            "unknown native target `{target_id}`"
-                        ))
-                        .into());
-                    }
+                    let entry = guard.native_targets.get_mut(target_id).ok_or_else(|| {
+                        DisasmError::NotFound(format!("unknown native target `{target_id}`"))
+                    })?;
+                    // Closing destroys the owner's namespace, so it is fenced like `execute`.
+                    enforce_session_ownership_for_access(
+                        target_id,
+                        &mut entry.owner_session_id,
+                        input.stateful,
+                        input.session_id.as_deref(),
+                        true,
+                    )?;
+                    guard.native_targets.remove(target_id);
                 }
                 let text = format!("Closed disassembler target {target_id}.");
                 let details_json = serde_json::json!({
@@ -1937,11 +1945,18 @@ impl DisasmTool {
                 let target_id = required_target(input)?;
                 let stored_ep = {
                     let mut guard = self.lock_registry();
-                    guard
-                        .external_targets
-                        .remove(target_id)
-                        .filter(|ownership| ownership.backend == backend)
-                        .and_then(|ownership| ownership.endpoint)
+                    if let Some(ext) = guard.external_targets.get_mut(target_id) {
+                        enforce_session_ownership_for_access(
+                            target_id,
+                            &mut ext.owner_session_id,
+                            input.stateful,
+                            input.session_id.as_deref(),
+                            true,
+                        )?;
+                        ext.endpoint.clone().filter(|_| ext.backend == backend)
+                    } else {
+                        None
+                    }
                 };
                 self.config
                     .external_bridge
@@ -1952,6 +1967,17 @@ impl DisasmTool {
                         timeout,
                     )
                     .await?;
+                {
+                    // Only now is the target gone. Until then its owner record must stay.
+                    let mut guard = self.lock_registry();
+                    if guard
+                        .external_targets
+                        .get(target_id)
+                        .is_some_and(|ext| ext.backend == backend)
+                    {
+                        guard.external_targets.remove(target_id);
+                    }
+                }
                 let text = format!("Closed disassembler target {target_id}.");
                 Ok(ToolOutput {
                     content_blocks: vec![ContentBlock::Text { text }],

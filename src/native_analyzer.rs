@@ -657,6 +657,13 @@ fn parse_pe(data: &[u8]) -> Result<BinaryAnalysis, DisasmError> {
         let raw_size = u64::from(read_u32(data, off + 16, Endian::Little)?);
         let raw_ptr = u64::from(read_u32(data, off + 20, Endian::Little)?);
         let chars = read_u32(data, off + 36, Endian::Little)?;
+        // `SizeOfRawData` is rounded up to the file alignment, so bytes past `VirtualSize` are
+        // padding. Some linkers leave `VirtualSize` at zero, and the loader then uses the raw size.
+        let file_size = if virtual_size == 0 {
+            raw_size
+        } else {
+            raw_size.min(virtual_size)
+        };
 
         let exec = (chars & 0x2000_0020) != 0;
         let read = (chars & 0x4000_0000) != 0;
@@ -673,7 +680,7 @@ fn parse_pe(data: &[u8]) -> Result<BinaryAnalysis, DisasmError> {
             },
             addr: image_base.saturating_add(virtual_addr),
             offset: raw_ptr,
-            size: raw_size.max(virtual_size.min(raw_size)),
+            size: file_size,
             flags: format!("{read_flag}{w}{x}"),
             kind: "PE_SECTION".to_owned(),
             executable: exec,
