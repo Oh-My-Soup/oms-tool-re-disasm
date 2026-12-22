@@ -11,7 +11,7 @@ use std::{
 };
 
 use rusqlite::{
-    Connection, ErrorCode,
+    Connection, ErrorCode, OpenFlags,
     config::DbConfig,
     hooks::{AuthContext, Authorization},
     limits::Limit,
@@ -59,7 +59,10 @@ impl SqlAnalysisDb {
         output_db_path: Option<PathBuf>,
     ) -> Result<Self, DisasmError> {
         let conn = match &output_db_path {
-            Some(path) => Connection::open(path)?,
+            Some(path) => {
+                check_replaceable(path)?;
+                Connection::open(path)?
+            }
             None => Connection::open_in_memory()?,
         };
         harden_sqlite_connection(&conn)?;
@@ -77,8 +80,10 @@ impl SqlAnalysisDb {
         existing_path: &Path,
         output_db_path: Option<PathBuf>,
     ) -> Result<Self, DisasmError> {
+        check_is_analysis_db(existing_path)?;
         let target_path = output_db_path.unwrap_or_else(|| existing_path.to_path_buf());
         if target_path != existing_path {
+            check_replaceable(&target_path)?;
             std::fs::copy(existing_path, &target_path).map_err(|error| {
                 DisasmError::Sqlite(format!("failed copying existing SQLite DB: {error}"))
             })?;
@@ -276,6 +281,47 @@ fn map_sqlite_exec_error(
         }
     }
     DisasmError::Sqlite(err.to_string())
+}
+
+/// Tables that only an analysis database has all of.
+const ANALYSIS_TABLES: &str =
+    "'binary_info', 'sections', 'symbols', 'functions', 'instructions', 'strings', 'xrefs'";
+const ANALYSIS_TABLE_COUNT: i64 = 7;
+
+/// Refuse a file that is no analysis database, before anything in it is changed. Projects often
+/// contain other SQLite databases.
+fn check_is_analysis_db(path: &Path) -> Result<(), DisasmError> {
+    let count_tables = || -> Result<i64, rusqlite::Error> {
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?.query_row(
+            &format!(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ({ANALYSIS_TABLES})"
+            ),
+            [],
+            |row| row.get(0),
+        )
+    };
+    let reason = match count_tables() {
+        Ok(ANALYSIS_TABLE_COUNT) => return Ok(()),
+        Ok(_) => "its tables are missing".to_owned(),
+        Err(error) => error.to_string(),
+    };
+    Err(DisasmError::InvalidArgument(format!(
+        "`{}` is not an analysis database of this tool: {reason}",
+        path.display()
+    )))
+}
+
+/// Refuse to write a new analysis over a file that is something else.
+fn check_replaceable(path: &Path) -> Result<(), DisasmError> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() > 0 => check_is_analysis_db(path),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(DisasmError::Sqlite(format!(
+            "failed checking output_db `{}`: {error}",
+            path.display()
+        ))),
+    }
 }
 
 fn harden_sqlite_connection(conn: &Connection) -> Result<(), DisasmError> {

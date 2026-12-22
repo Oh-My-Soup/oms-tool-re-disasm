@@ -1913,3 +1913,36 @@ fn symbols_that_share_one_long_name_do_not_multiply_it() {
     assert_eq!(sizes.clone().max(), Some(1024));
     assert!(sizes.sum::<usize>() <= 16 * 1024 * 1024 + 1024);
 }
+
+#[test]
+fn a_database_that_is_no_analysis_is_refused_and_not_changed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let foreign = tmp.path().join("app.sqlite");
+    rusqlite::Connection::open(&foreign)
+        .and_then(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE functions (id INTEGER, body TEXT); INSERT INTO functions VALUES (1, 'mine');",
+            )
+        })
+        .expect("create a database of another program");
+    let before = std::fs::read(&foreign).unwrap();
+    let analysis = analyze_binary_bytes(&build_synthetic_elf64_x86_64()).expect("analyze");
+    let own = tmp.path().join("own.sqlite");
+    SqlAnalysisDb::from_analysis("a.elf", &analysis, Some(own.clone())).expect("create");
+
+    let refusals = [
+        SqlAnalysisDb::from_existing_sqlite_db(&foreign, None),
+        SqlAnalysisDb::from_existing_sqlite_db(&own, Some(foreign.clone())),
+        SqlAnalysisDb::from_analysis("a.elf", &analysis, Some(foreign.clone())),
+    ];
+    for refusal in refusals {
+        assert!(
+            matches!(&refusal, Err(DisasmError::InvalidArgument(message)) if message.contains("app.sqlite")),
+            "got {:?}",
+            refusal.map(|_| "a database")
+        );
+    }
+    assert_eq!(std::fs::read(&foreign).unwrap(), before);
+    // A database of this tool can still be written again.
+    SqlAnalysisDb::from_analysis("a.elf", &analysis, Some(own)).expect("replace");
+}
