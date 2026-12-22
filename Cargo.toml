@@ -30,7 +30,6 @@ tokio = { version = "1", features = [
 ] }
 
 [dev-dependencies]
-semver = "1"
 tempfile = "3"
 
 [lints.rust]

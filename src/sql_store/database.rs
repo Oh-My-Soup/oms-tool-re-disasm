@@ -1,0 +1,346 @@
+//! The analysis database of one target: limits, query execution and saving.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use rusqlite::{
+    Connection, ErrorCode,
+    config::DbConfig,
+    hooks::{AuthContext, Authorization},
+    limits::Limit,
+    params,
+    types::ValueRef,
+};
+
+use crate::{
+    native_analyzer::BinaryAnalysis,
+    sql_store::{
+        policy::{authorize_sqlite_action, classify_and_validate_sql},
+        schema::{init_schema, populate_from_analysis},
+    },
+    types::{DEFAULT_MAX_QUERY_ROWS, DisasmError, DisassemblerQueryResult, SqlAccessKind},
+};
+
+/// Maximum string/blob/row size enforced via `SQLITE_LIMIT_LENGTH` (4 MiB).
+pub const SQLITE_MAX_LENGTH_BYTES: i32 = 4 * 1024 * 1024;
+
+/// Maximum SQL text length enforced via `SQLITE_LIMIT_SQL_LENGTH` (64 KiB).
+pub const SQLITE_MAX_SQL_LENGTH_BYTES: i32 = 64 * 1024;
+
+/// Maximum compound SELECT terms enforced via `SQLITE_LIMIT_COMPOUND_SELECT`.
+pub const SQLITE_MAX_COMPOUND_SELECT: i32 = 16;
+
+/// Maximum expression tree depth enforced via `SQLITE_LIMIT_EXPR_DEPTH`.
+pub const SQLITE_MAX_EXPR_DEPTH: i32 = 64;
+
+/// Default SQL execution deadline when caller does not specify an explicit timeout.
+const DEFAULT_SQL_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// SQLite-backed relational database for an opened binary target.
+pub struct SqlAnalysisDb {
+    conn: Connection,
+    output_db_path: Option<PathBuf>,
+    dirty: bool,
+}
+
+impl SqlAnalysisDb {
+    /// Open or create a SQLite analysis database (in-memory, or persisted at `output_db_path`)
+    /// and populate it from `analysis`.
+    pub fn from_analysis(
+        input_path_display: &str,
+        analysis: &BinaryAnalysis,
+        output_db_path: Option<PathBuf>,
+    ) -> Result<Self, DisasmError> {
+        let conn = match &output_db_path {
+            Some(path) => Connection::open(path)?,
+            None => Connection::open_in_memory()?,
+        };
+        harden_sqlite_connection(&conn)?;
+        init_schema(&conn)?;
+        populate_from_analysis(&conn, input_path_display, analysis)?;
+        Ok(Self {
+            conn,
+            output_db_path,
+            dirty: false,
+        })
+    }
+
+    /// Open an existing OMS SQLite analysis database file directly.
+    pub fn from_existing_sqlite_db(
+        existing_path: &Path,
+        output_db_path: Option<PathBuf>,
+    ) -> Result<Self, DisasmError> {
+        let target_path = output_db_path.unwrap_or_else(|| existing_path.to_path_buf());
+        if target_path != existing_path {
+            std::fs::copy(existing_path, &target_path).map_err(|error| {
+                DisasmError::Sqlite(format!("failed copying existing SQLite DB: {error}"))
+            })?;
+        }
+        let conn = Connection::open(&target_path)?;
+        harden_sqlite_connection(&conn)?;
+        init_schema(&conn)?;
+        Ok(Self {
+            conn,
+            output_db_path: Some(target_path),
+            dirty: false,
+        })
+    }
+
+    pub fn output_db_path(&self) -> Option<&Path> {
+        self.output_db_path.as_deref()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Execute a pre-validated SQL query (`SELECT` or writable annotation `INSERT`/`UPDATE`/`DELETE`)
+    /// using the default SQL execution deadline.
+    pub fn execute_validated_sql(
+        &mut self,
+        sql: &str,
+        access: &SqlAccessKind,
+        max_rows: usize,
+    ) -> Result<DisassemblerQueryResult, DisasmError> {
+        self.execute_validated_sql_with_timeout(sql, access, max_rows, DEFAULT_SQL_QUERY_TIMEOUT)
+    }
+
+    /// Execute a pre-validated SQL query (`SELECT` or writable annotation `INSERT`/`UPDATE`/`DELETE`)
+    /// protected by a strict SQLite authorizer (blocking triggers and unauthorized tables) and a
+    /// `progress_handler` deadline guard (`timeout`).
+    pub fn execute_validated_sql_with_timeout(
+        &mut self,
+        sql: &str,
+        access: &SqlAccessKind,
+        max_rows: usize,
+        timeout: Duration,
+    ) -> Result<DisassemblerQueryResult, DisasmError> {
+        let row_cap = max_rows.max(1);
+        let allow_annotation_write = matches!(access, SqlAccessKind::AnnotationWrite { .. });
+
+        match access {
+            SqlAccessKind::ReadOnlySelect => {
+                self.conn.execute_batch("PRAGMA query_only = ON;")?;
+            }
+            SqlAccessKind::AnnotationWrite { .. } => {
+                self.conn.execute_batch("PRAGMA query_only = OFF;")?;
+            }
+        }
+
+        // Install strict SQLite authorizer & progress_handler deadline guard BEFORE prepare/step.
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let timed_out_flag = Arc::clone(&timed_out);
+        let deadline = Instant::now() + timeout;
+        self.conn.progress_handler(
+            4_096,
+            Some(move || {
+                if Instant::now() >= deadline {
+                    timed_out_flag.store(true, Ordering::SeqCst);
+                    true
+                } else {
+                    false
+                }
+            }),
+        );
+
+        self.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            authorize_sqlite_action(ctx, allow_annotation_write)
+        }));
+
+        let exec_res: Result<DisassemblerQueryResult, rusqlite::Error> = match access {
+            SqlAccessKind::ReadOnlySelect => run_readonly_select_raw(&self.conn, sql, row_cap),
+            SqlAccessKind::AnnotationWrite { .. } => {
+                let mut stmt = match self.conn.prepare(sql) {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        self.conn
+                            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+                        self.conn.progress_handler(0, None::<fn() -> bool>);
+                        return Err(map_sqlite_exec_error(&error, &timed_out, timeout));
+                    }
+                };
+                stmt.execute([]).map(|affected| DisassemblerQueryResult {
+                    columns: vec!["rows_affected".to_owned()],
+                    rows: vec![BTreeMap::from([(
+                        "rows_affected".to_owned(),
+                        serde_json::json!(affected),
+                    )])],
+                    truncated: Some(false),
+                    rows_affected: Some(affected),
+                })
+            }
+        };
+
+        // Always remove hooks before running internal PRAGMAs or returning!
+        self.conn
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        self.conn.progress_handler(0, None::<fn() -> bool>);
+
+        if matches!(access, SqlAccessKind::ReadOnlySelect) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort restore; every later write path sets query_only itself"
+            )]
+            let _ = self.conn.execute_batch("PRAGMA query_only = OFF;");
+        }
+
+        match exec_res {
+            Ok(qr) => {
+                if allow_annotation_write {
+                    self.dirty = true;
+                }
+                Ok(qr)
+            }
+            Err(error) => Err(map_sqlite_exec_error(&error, &timed_out, timeout)),
+        }
+    }
+
+    /// Persist/flush the database to `dest_path` (or its configured `output_db_path`).
+    pub fn save(&mut self, fallback_dest: &Path) -> Result<PathBuf, DisasmError> {
+        self.conn.execute_batch("PRAGMA query_only = OFF;")?;
+        if let Some(existing_path) = &self.output_db_path {
+            // Connection is already backed by `existing_path` in DELETE journal mode;
+            // force a checkpoint/shrink so all pages are synced cleanly on disk.
+            self.conn.execute_batch("PRAGMA shrink_memory;")?;
+            self.dirty = false;
+            return Ok(existing_path.clone());
+        }
+
+        if let Some(parent) = fallback_dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                DisasmError::Sqlite(format!(
+                    "failed to create output database parent directory: {error}"
+                ))
+            })?;
+        }
+        if fallback_dest.exists() {
+            std::fs::remove_file(fallback_dest).map_err(|error| {
+                DisasmError::Sqlite(format!("failed to replace existing output_db: {error}"))
+            })?;
+        }
+        let dest_str = fallback_dest.to_str().ok_or_else(|| {
+            DisasmError::InvalidArgument("output_db path must be valid UTF-8".to_owned())
+        })?;
+        self.conn.execute("VACUUM INTO ?1", params![dest_str])?;
+        let saved = fallback_dest.to_path_buf();
+        self.output_db_path = Some(saved.clone());
+        self.dirty = false;
+        Ok(saved)
+    }
+
+    /// Convenience read helper used by the sandboxed `native-binary` expression evaluator.
+    pub fn query_readonly(&mut self, sql: &str) -> Result<DisassemblerQueryResult, DisasmError> {
+        self.query_readonly_with_timeout(sql, DEFAULT_SQL_QUERY_TIMEOUT)
+    }
+
+    /// Read-only SELECT helper enforcing an explicit execution deadline.
+    pub fn query_readonly_with_timeout(
+        &mut self,
+        sql: &str,
+        timeout: Duration,
+    ) -> Result<DisassemblerQueryResult, DisasmError> {
+        let access = classify_and_validate_sql(sql)?;
+        if !matches!(access, SqlAccessKind::ReadOnlySelect) {
+            return Err(DisasmError::SqlPolicyViolation(
+                "expected read-only SELECT query".to_owned(),
+            ));
+        }
+        self.execute_validated_sql_with_timeout(sql, &access, DEFAULT_MAX_QUERY_ROWS, timeout)
+    }
+}
+
+fn map_sqlite_exec_error(
+    err: &rusqlite::Error,
+    timed_out: &AtomicBool,
+    timeout: Duration,
+) -> DisasmError {
+    if timed_out.load(Ordering::SeqCst) {
+        return DisasmError::Sqlite(format!(
+            "SQL query timed out after {}ms",
+            timeout.as_millis()
+        ));
+    }
+    if let rusqlite::Error::SqliteFailure(failure, _) = err {
+        if failure.code == ErrorCode::AuthorizationForStatementDenied {
+            return DisasmError::SqlPolicyViolation(format!(
+                "SQLite authorizer denied statement or trigger execution: {err}"
+            ));
+        }
+    }
+    DisasmError::Sqlite(err.to_string())
+}
+
+fn harden_sqlite_connection(conn: &Connection) -> Result<(), DisasmError> {
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER, false)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, SQLITE_MAX_LENGTH_BYTES);
+    conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, SQLITE_MAX_SQL_LENGTH_BYTES);
+    conn.set_limit(
+        Limit::SQLITE_LIMIT_COMPOUND_SELECT,
+        SQLITE_MAX_COMPOUND_SELECT,
+    );
+    conn.set_limit(Limit::SQLITE_LIMIT_EXPR_DEPTH, SQLITE_MAX_EXPR_DEPTH);
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
+    conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA foreign_keys = ON;")?;
+    Ok(())
+}
+
+fn run_readonly_select_raw(
+    conn: &Connection,
+    sql: &str,
+    max_rows: usize,
+) -> Result<DisassemblerQueryResult, rusqlite::Error> {
+    let mut stmt = conn.prepare(sql)?;
+    if !stmt.readonly() {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_AUTH),
+            Some("SQLite VDBE compiler reported statement is not read-only".to_owned()),
+        ));
+    }
+
+    let columns: Vec<String> = stmt.column_names().into_iter().map(str::to_owned).collect();
+    let col_count = columns.len();
+    let mut raw_rows = stmt.query([])?;
+    let mut rows = Vec::new();
+    let mut truncated = false;
+
+    while let Some(row) = raw_rows.next()? {
+        if rows.len() >= max_rows {
+            truncated = true;
+            break;
+        }
+        let mut map = BTreeMap::new();
+        for (idx, col_name) in columns.iter().enumerate().take(col_count) {
+            let val_ref = row.get_ref(idx)?;
+            let json_val = match val_ref {
+                ValueRef::Null => serde_json::Value::Null,
+                ValueRef::Integer(i) => serde_json::json!(i),
+                ValueRef::Real(float) => serde_json::Number::from_f64(float)
+                    .map_or(serde_json::Value::Null, serde_json::Value::Number),
+                ValueRef::Text(bytes) => {
+                    serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned())
+                }
+                ValueRef::Blob(bytes) => {
+                    serde_json::Value::String(format!("0x{}", hex::encode(bytes)))
+                }
+            };
+            map.insert(col_name.clone(), json_val);
+        }
+        rows.push(map);
+    }
+
+    Ok(DisassemblerQueryResult {
+        columns,
+        rows,
+        truncated: Some(truncated),
+        rows_affected: None,
+    })
+}

@@ -1,0 +1,505 @@
+//! Actions on targets of the native analyzer.
+
+use std::{collections::BTreeMap, sync::atomic::Ordering, time::Duration};
+
+use oms_contracts::{ContentBlock, ToolOutput};
+use oms_sdk::SdkError;
+
+use crate::{
+    native_analyzer::analyze_binary_bytes,
+    sql_store::SqlAnalysisDb,
+    tool::{
+        action::{required, required_target},
+        executor::DisasmTool,
+        native_script::evaluate_native_script,
+        render::{format_execution, format_query, format_targets},
+        session_ownership::{
+            NativeTargetEntry, apply_session_reset, enforce_session_ownership_for_access,
+        },
+        workspace_path::{
+            canonical_workspace_root, resolve_workspace_input_path,
+            resolve_workspace_output_db_path,
+        },
+    },
+    types::{
+        DisasmAction, DisasmActionAnalysis, DisasmBackendKind, DisasmError, DisasmInput,
+        DisassemblerExecutionResult, DisassemblerTarget,
+    },
+};
+
+/// Maximum input binary or SQLite file size permitted by `open` before reading into RAM (64 MiB).
+pub const MAX_INPUT_BINARY_BYTES: u64 = 64 * 1024 * 1024;
+
+impl DisasmTool {
+    fn open_native_target(&self, input: &DisasmInput) -> Result<DisassemblerTarget, DisasmError> {
+        let raw_file = required(input.file.as_deref(), "file is required for open")?;
+        let resolved_input = resolve_workspace_input_path(&self.config.workspace_dir, raw_file)?;
+        let resolved_output_db = match &input.output_db {
+            Some(raw_db) => Some(resolve_workspace_output_db_path(
+                &self.config.workspace_dir,
+                raw_db,
+            )?),
+            None => None,
+        };
+
+        let meta = std::fs::metadata(&resolved_input).map_err(|error| {
+            DisasmError::BinaryParse(format!(
+                "failed reading metadata for `{}`: {error}",
+                resolved_input.display()
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(DisasmError::InvalidArgument(format!(
+                "input path `{}` must be a regular file",
+                resolved_input.display()
+            )));
+        }
+        if meta.len() > MAX_INPUT_BINARY_BYTES {
+            return Err(DisasmError::InvalidArgument(format!(
+                "input file `{}` is {} bytes, exceeding maximum allowed size of {} bytes",
+                resolved_input.display(),
+                meta.len(),
+                MAX_INPUT_BINARY_BYTES
+            )));
+        }
+
+        let bytes = std::fs::read(&resolved_input).map_err(|error| {
+            DisasmError::BinaryParse(format!(
+                "failed reading binary `{}`: {error}",
+                resolved_input.display()
+            ))
+        })?;
+
+        let seq = self.next_target_seq.fetch_add(1, Ordering::Relaxed);
+        let target_id = format!("native-{seq}");
+
+        let (mut target_info, sql_db) = if bytes.starts_with(b"SQLite format 3\0") {
+            let db = SqlAnalysisDb::from_existing_sqlite_db(&resolved_input, resolved_output_db)?;
+            let db_path_str = db
+                .output_db_path()
+                .map(|path| path.to_string_lossy().into_owned());
+            let info = DisassemblerTarget {
+                id: target_id.clone(),
+                backend: DisasmBackendKind::NativeBinary.id().to_owned(),
+                label: Some(
+                    resolved_input
+                        .file_name()
+                        .map_or_else(|| target_id.clone(), |n| n.to_string_lossy().into_owned()),
+                ),
+                database_path: db_path_str,
+                input_path: Some(resolved_input.to_string_lossy().into_owned()),
+                runtime: Some("oms-native-sqlite".to_owned()),
+                version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                processor: None,
+                bits: None,
+                pid: None,
+                session_id: None,
+                metadata: BTreeMap::new(),
+            };
+            (info, db)
+        } else {
+            let analysis = analyze_binary_bytes(&bytes)?;
+            let input_display = resolved_input.to_string_lossy().into_owned();
+            let db = SqlAnalysisDb::from_analysis(&input_display, &analysis, resolved_output_db)?;
+            let db_path_str = db
+                .output_db_path()
+                .map(|path| path.to_string_lossy().into_owned());
+
+            let mut metadata = BTreeMap::new();
+            metadata.insert(
+                "format".to_owned(),
+                serde_json::json!(analysis.format.as_str()),
+            );
+            metadata.insert(
+                "entry_addr".to_owned(),
+                serde_json::json!(format!("0x{:x}", analysis.entry_addr)),
+            );
+            metadata.insert(
+                "section_count".to_owned(),
+                serde_json::json!(analysis.sections.len()),
+            );
+            metadata.insert(
+                "symbol_count".to_owned(),
+                serde_json::json!(analysis.symbols.len()),
+            );
+            metadata.insert(
+                "function_count".to_owned(),
+                serde_json::json!(analysis.functions.len()),
+            );
+            metadata.insert(
+                "instruction_count".to_owned(),
+                serde_json::json!(analysis.instructions.len()),
+            );
+            metadata.insert(
+                "string_count".to_owned(),
+                serde_json::json!(analysis.strings.len()),
+            );
+            metadata.insert(
+                "xref_count".to_owned(),
+                serde_json::json!(analysis.xrefs.len()),
+            );
+
+            let info = DisassemblerTarget {
+                id: target_id.clone(),
+                backend: DisasmBackendKind::NativeBinary.id().to_owned(),
+                label: Some(
+                    resolved_input
+                        .file_name()
+                        .map_or_else(|| target_id.clone(), |n| n.to_string_lossy().into_owned()),
+                ),
+                database_path: db_path_str,
+                input_path: Some(input_display),
+                runtime: Some("oms-native-rust".to_owned()),
+                version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                processor: Some(analysis.arch),
+                bits: Some(analysis.bits),
+                pid: None,
+                session_id: None,
+                metadata,
+            };
+            (info, db)
+        };
+
+        let mut owner_session_id = None;
+        if input.stateful == Some(true) {
+            let sid = input
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    DisasmError::InvalidArgument(
+                        "`session_id` is required when stateful=true".to_owned(),
+                    )
+                })?;
+            owner_session_id = Some(sid.to_owned());
+            target_info.session_id.clone_from(&owner_session_id);
+        } else if input.session_id.is_some() {
+            return Err(DisasmError::InvalidArgument(
+                "`session_id` on open requires stateful=true".to_owned(),
+            ));
+        }
+
+        let mut guard = self.lock_registry();
+        guard.native_targets.insert(
+            target_id,
+            NativeTargetEntry {
+                info: target_info.clone(),
+                db: sql_db,
+                owner_session_id,
+                stateful_vars: BTreeMap::new(),
+            },
+        );
+        Ok(target_info)
+    }
+}
+
+impl DisasmTool {
+    pub(super) fn execute_native_backend(
+        &self,
+        input: &DisasmInput,
+        analysis: &DisasmActionAnalysis,
+        timeout: Duration,
+    ) -> Result<ToolOutput, SdkError> {
+        let backend = DisasmBackendKind::NativeBinary;
+        let caps = backend.capabilities();
+
+        match input.action {
+            DisasmAction::Open => {
+                let opened = self.open_native_target(input)?;
+                let text = format!(
+                    "Opened and analyzed {}.\n{}",
+                    opened.id,
+                    format_targets(backend.id(), std::slice::from_ref(&opened))
+                );
+                let details_json = serde_json::json!({
+                    "action": "open",
+                    "success": true,
+                    "backend": backend.id(),
+                    "backendLabel": backend.label(),
+                    "capabilities": caps,
+                    "scheduling_class": analysis.scheduling_class,
+                    "approval_severity": analysis.approval_severity,
+                    "target": opened.id,
+                    "opened": opened,
+                });
+                Ok(ToolOutput {
+                    content_blocks: vec![ContentBlock::Text { text }],
+                    details_json,
+                    is_error: false,
+                    artifacts: Vec::new(),
+                })
+            }
+
+            DisasmAction::List => {
+                let targets: Vec<DisassemblerTarget> = {
+                    let guard = self.lock_registry();
+                    guard
+                        .native_targets
+                        .values()
+                        .map(|entry| {
+                            let mut info = entry.info.clone();
+                            info.session_id.clone_from(&entry.owner_session_id);
+                            info
+                        })
+                        .collect()
+                };
+                let text = format_targets(backend.id(), &targets);
+                let details_json = serde_json::json!({
+                    "action": "list",
+                    "success": true,
+                    "backend": backend.id(),
+                    "backendLabel": backend.label(),
+                    "capabilities": caps,
+                    "scheduling_class": analysis.scheduling_class,
+                    "approval_severity": analysis.approval_severity,
+                    "targets": targets,
+                });
+                Ok(ToolOutput {
+                    content_blocks: vec![ContentBlock::Text { text }],
+                    details_json,
+                    is_error: false,
+                    artifacts: Vec::new(),
+                })
+            }
+
+            DisasmAction::Query => {
+                let target_id = required_target(input)?;
+                let sql = required(input.sql.as_deref(), "`sql` is required for query")?.trim();
+                let access = analysis.sql_access.as_ref().ok_or_else(|| {
+                    DisasmError::SqlPolicyViolation("query has no classified SQL access".to_owned())
+                })?;
+
+                let query_res = {
+                    let mut guard = self.lock_registry();
+                    let entry = guard.native_targets.get_mut(target_id).ok_or_else(|| {
+                        DisasmError::NotFound(format!("unknown native target `{target_id}`"))
+                    })?;
+                    enforce_session_ownership_for_access(
+                        target_id,
+                        &mut entry.owner_session_id,
+                        input.stateful,
+                        input.session_id.as_deref(),
+                        false,
+                    )?;
+                    entry.info.session_id = entry.owner_session_id.clone();
+                    entry.db.execute_validated_sql_with_timeout(
+                        sql,
+                        access,
+                        self.config.max_query_rows,
+                        timeout,
+                    )?
+                };
+
+                let text = format_query(&query_res);
+                let details_json = serde_json::json!({
+                    "action": "query",
+                    "success": true,
+                    "backend": backend.id(),
+                    "backendLabel": backend.label(),
+                    "capabilities": caps,
+                    "scheduling_class": analysis.scheduling_class,
+                    "approval_severity": analysis.approval_severity,
+                    "sql_access": access,
+                    "target": target_id,
+                    "query": query_res,
+                });
+                Ok(ToolOutput {
+                    content_blocks: vec![ContentBlock::Text { text }],
+                    details_json,
+                    is_error: false,
+                    artifacts: Vec::new(),
+                })
+            }
+
+            DisasmAction::Execute => {
+                let target_id = required_target(input)?;
+                let code = required(input.code.as_deref(), "`code` is required for execute")?;
+                let exec_res = {
+                    let mut guard = self.lock_registry();
+                    let entry = guard.native_targets.get_mut(target_id).ok_or_else(|| {
+                        DisasmError::NotFound(format!("unknown native target `{target_id}`"))
+                    })?;
+                    enforce_session_ownership_for_access(
+                        target_id,
+                        &mut entry.owner_session_id,
+                        input.stateful,
+                        input.session_id.as_deref(),
+                        true,
+                    )?;
+                    entry.info.session_id = entry.owner_session_id.clone();
+                    let is_stateful =
+                        input.stateful.unwrap_or(false) || entry.owner_session_id.is_some();
+                    evaluate_native_script(entry, code, is_stateful, timeout)?
+                };
+
+                let text = format_execution(&exec_res);
+                let details_json = serde_json::json!({
+                    "action": "execute",
+                    "success": true,
+                    "backend": backend.id(),
+                    "backendLabel": backend.label(),
+                    "capabilities": caps,
+                    "scheduling_class": analysis.scheduling_class,
+                    "approval_severity": analysis.approval_severity,
+                    "target": target_id,
+                    "execution": exec_res,
+                });
+                Ok(ToolOutput {
+                    content_blocks: vec![ContentBlock::Text { text }],
+                    details_json,
+                    is_error: false,
+                    artifacts: Vec::new(),
+                })
+            }
+
+            DisasmAction::Reset => {
+                let target_id = required_target(input)?;
+                let session_id = required(
+                    input.session_id.as_deref(),
+                    "`session_id` is required for reset",
+                )?
+                .trim();
+                let takeover = input.takeover.unwrap_or(false);
+                let release = input.release.unwrap_or(false);
+
+                let new_owner = {
+                    let mut guard = self.lock_registry();
+                    let entry = guard.native_targets.get_mut(target_id).ok_or_else(|| {
+                        DisasmError::NotFound(format!("unknown native target `{target_id}`"))
+                    })?;
+                    apply_session_reset(
+                        target_id,
+                        &mut entry.owner_session_id,
+                        Some(&mut entry.stateful_vars),
+                        session_id,
+                        takeover,
+                        release,
+                    )?;
+                    entry.info.session_id = entry.owner_session_id.clone();
+                    entry.owner_session_id.clone()
+                };
+
+                let text = if release {
+                    "Execution namespace reset and released.".to_owned()
+                } else {
+                    "Execution namespace reset.".to_owned()
+                };
+                let details_json = serde_json::json!({
+                    "action": "reset",
+                    "success": true,
+                    "backend": backend.id(),
+                    "backendLabel": backend.label(),
+                    "capabilities": caps,
+                    "scheduling_class": analysis.scheduling_class,
+                    "approval_severity": analysis.approval_severity,
+                    "target": target_id,
+                    "owner_session_id": new_owner,
+                    "takeover": takeover,
+                    "release": release,
+                });
+                Ok(ToolOutput {
+                    content_blocks: vec![ContentBlock::Text { text }],
+                    details_json,
+                    is_error: false,
+                    artifacts: Vec::new(),
+                })
+            }
+
+            DisasmAction::Save => {
+                let target_id = required_target(input)?;
+                let ws_canon = canonical_workspace_root(&self.config.workspace_dir)?;
+                let fallback_path = ws_canon
+                    .join(".oms-disasm")
+                    .join(format!("{target_id}.sqlite"));
+
+                let saved_path = {
+                    let mut guard = self.lock_registry();
+                    let entry = guard.native_targets.get_mut(target_id).ok_or_else(|| {
+                        DisasmError::NotFound(format!("unknown native target `{target_id}`"))
+                    })?;
+                    enforce_session_ownership_for_access(
+                        target_id,
+                        &mut entry.owner_session_id,
+                        input.stateful,
+                        input.session_id.as_deref(),
+                        false,
+                    )?;
+                    entry.info.session_id = entry.owner_session_id.clone();
+                    let saved = entry.db.save(&fallback_path)?;
+                    entry.info.database_path = Some(saved.to_string_lossy().into_owned());
+                    saved
+                };
+
+                let exec_res = DisassemblerExecutionResult {
+                    result: Some(serde_json::json!({
+                        "saved": true,
+                        "database_path": saved_path.to_string_lossy(),
+                    })),
+                    stdout: None,
+                    stderr: None,
+                    truncated: Some(false),
+                };
+                let text = format!("Database saved.\n{}", format_execution(&exec_res));
+                let details_json = serde_json::json!({
+                    "action": "save",
+                    "success": true,
+                    "backend": backend.id(),
+                    "backendLabel": backend.label(),
+                    "capabilities": caps,
+                    "scheduling_class": analysis.scheduling_class,
+                    "approval_severity": analysis.approval_severity,
+                    "target": target_id,
+                    "execution": exec_res,
+                });
+                Ok(ToolOutput {
+                    content_blocks: vec![ContentBlock::Text { text }],
+                    details_json,
+                    is_error: false,
+                    artifacts: Vec::new(),
+                })
+            }
+
+            DisasmAction::Close => {
+                let target_id = required_target(input)?;
+                {
+                    let mut guard = self.lock_registry();
+                    let entry = guard.native_targets.get_mut(target_id).ok_or_else(|| {
+                        DisasmError::NotFound(format!("unknown native target `{target_id}`"))
+                    })?;
+                    // Closing destroys the owner's namespace, so it is fenced like `execute`.
+                    enforce_session_ownership_for_access(
+                        target_id,
+                        &mut entry.owner_session_id,
+                        input.stateful,
+                        input.session_id.as_deref(),
+                        true,
+                    )?;
+                    guard.native_targets.remove(target_id);
+                }
+                let text = format!("Closed disassembler target {target_id}.");
+                let details_json = serde_json::json!({
+                    "action": "close",
+                    "success": true,
+                    "backend": backend.id(),
+                    "backendLabel": backend.label(),
+                    "capabilities": caps,
+                    "scheduling_class": analysis.scheduling_class,
+                    "approval_severity": analysis.approval_severity,
+                    "target": target_id,
+                });
+                Ok(ToolOutput {
+                    content_blocks: vec![ContentBlock::Text { text }],
+                    details_json,
+                    is_error: false,
+                    artifacts: Vec::new(),
+                })
+            }
+
+            DisasmAction::Backends => Err(DisasmError::InvalidArgument(
+                "`backends` is handled prior to backend dispatch".to_owned(),
+            )
+            .into()),
+        }
+    }
+}
