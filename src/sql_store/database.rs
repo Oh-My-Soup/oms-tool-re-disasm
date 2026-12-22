@@ -2,6 +2,8 @@
 
 use std::{
     collections::BTreeMap,
+    fs::File,
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -13,6 +15,7 @@ use std::{
 use oms_sdk::CancelSignal;
 use rusqlite::{
     Connection, ErrorCode, OpenFlags,
+    backup::{Backup, StepResult},
     config::DbConfig,
     hooks::{AuthContext, Authorization},
     limits::Limit,
@@ -94,13 +97,14 @@ impl SqlAnalysisDb {
         let conn = match &output_db_path {
             Some(path) => {
                 check_replaceable(path)?;
-                Connection::open(path)?
+                open_output(path)?
             }
             None => Connection::open_in_memory()?,
         };
         harden_sqlite_connection(&conn)?;
         init_schema(&conn)?;
         populate_from_analysis(&conn, input_path_display, analysis)?;
+        share_with_others(&conn)?;
         Ok(Self {
             conn,
             output_db_path,
@@ -113,17 +117,26 @@ impl SqlAnalysisDb {
         existing_path: &Path,
         output_db_path: Option<PathBuf>,
     ) -> Result<Self, DisasmError> {
-        check_is_analysis_db(existing_path)?;
+        let existing = check_is_analysis_db(existing_path)?;
         let target_path = output_db_path.unwrap_or_else(|| existing_path.to_path_buf());
-        if target_path != existing_path {
+        let conn = if target_path == existing_path {
+            drop(existing);
+            open_checked(&target_path, false)?
+        } else {
             check_replaceable(&target_path)?;
-            std::fs::copy(existing_path, &target_path).map_err(|error| {
-                DisasmError::Sqlite(format!("failed copying existing SQLite DB: {error}"))
-            })?;
-        }
-        let conn = Connection::open(&target_path)?;
+            let mut conn = open_output(&target_path)?;
+            let copied = Backup::new(&existing, &mut conn)?.step(ALL_PAGES)?;
+            if copied != StepResult::Done {
+                return Err(DisasmError::Sqlite(format!(
+                    "failed copying `{}`: another program uses it",
+                    existing_path.display()
+                )));
+            }
+            conn
+        };
         harden_sqlite_connection(&conn)?;
         init_schema(&conn)?;
+        share_with_others(&conn)?;
         Ok(Self {
             conn,
             output_db_path: Some(target_path),
@@ -282,8 +295,9 @@ impl SqlAnalysisDb {
         let copied = self.conn.execute("VACUUM INTO ?1", params![dest_str]);
         self.conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
         copied?;
-        let conn = Connection::open(fallback_dest)?;
+        let conn = open_checked(fallback_dest, false)?;
         harden_sqlite_connection(&conn)?;
+        share_with_others(&conn)?;
         self.conn = conn;
         let saved = fallback_dest.to_path_buf();
         self.output_db_path = Some(saved.clone());
@@ -344,52 +358,116 @@ fn map_sqlite_exec_error(
     DisasmError::Sqlite(err.to_string())
 }
 
+/// For [`Backup::step`].
+const ALL_PAGES: i32 = -1;
+
 /// Tables that only an analysis database has all of.
 const ANALYSIS_TABLES: &str =
     "'binary_info', 'sections', 'symbols', 'functions', 'instructions', 'strings', 'xrefs'";
 const ANALYSIS_TABLE_COUNT: i64 = 7;
 
 /// Refuse a file that is no analysis database, before anything in it is changed. Projects often
-/// contain other SQLite databases.
-fn check_is_analysis_db(path: &Path) -> Result<(), DisasmError> {
-    let count_tables = |flags| -> Result<i64, rusqlite::Error> {
-        Connection::open_with_flags(path, flags)?.query_row(
-            &format!(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ({ANALYSIS_TABLES})"
-            ),
-            [],
-            |row| row.get(0),
-        )
+/// contain other SQLite databases. Returns the connection to read it.
+fn check_is_analysis_db(path: &Path) -> Result<Connection, DisasmError> {
+    let open = |flags| -> Result<(Connection, i64), rusqlite::Error> {
+        let conn = Connection::open_with_flags(path, flags)?;
+        let count = count_analysis_tables(&conn)?;
+        Ok((conn, count))
     };
-    let count = count_tables(OpenFlags::SQLITE_OPEN_READ_ONLY).or_else(|error| {
+    let opened = open(OpenFlags::SQLITE_OPEN_READ_ONLY).or_else(|error| {
         let was_interrupted = error.sqlite_error().is_some_and(|error| {
             error.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
         });
         // A program ended in the middle of a change. Nobody can read the file before SQLite has
         // undone that change, and for this it has to write.
         if was_interrupted {
-            count_tables(OpenFlags::SQLITE_OPEN_READ_WRITE)
+            open(OpenFlags::SQLITE_OPEN_READ_WRITE)
         } else {
             Err(error)
         }
     });
-    let reason = match count {
-        Ok(ANALYSIS_TABLE_COUNT) => return Ok(()),
-        Ok(_) => "its tables are missing".to_owned(),
-        Err(error) => error.to_string(),
-    };
-    Err(DisasmError::InvalidArgument(format!(
+    match opened {
+        Ok((conn, ANALYSIS_TABLE_COUNT)) => Ok(conn),
+        Ok(_) => Err(not_an_analysis_db(path, "its tables are missing")),
+        Err(error) => Err(not_an_analysis_db(path, &error.to_string())),
+    }
+}
+
+fn count_analysis_tables(conn: &Connection) -> Result<i64, rusqlite::Error> {
+    conn.query_row(
+        &format!(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ({ANALYSIS_TABLES})"
+        ),
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// Whether nothing was ever stored in the database, as in a new file.
+fn is_unused(conn: &Connection) -> Result<bool, rusqlite::Error> {
+    for pragma in ["schema_version", "user_version", "application_id"] {
+        let value: i64 = conn.pragma_query_value(None, pragma, |row| row.get(0))?;
+        if value != 0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn not_an_analysis_db(path: &Path, reason: &str) -> DisasmError {
+    DisasmError::InvalidArgument(format!(
         "`{}` is not an analysis database of this tool: {reason}",
         path.display()
-    )))
+    ))
+}
+
+/// Open the file for a new analysis, and create it if there is none.
+fn open_output(path: &Path) -> Result<Connection, DisasmError> {
+    match File::create_new(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(DisasmError::Sqlite(format!(
+                "failed creating output_db `{}`: {error}",
+                path.display()
+            )));
+        }
+    }
+    open_checked(path, true)
+}
+
+/// Open a database to write in it. Another program can put a file there after every check of the
+/// path, so the opened file itself is checked before the first write. Nobody else can change it
+/// until [`share_with_others`].
+fn open_checked(path: &Path, may_be_unused: bool) -> Result<Connection, DisasmError> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let is_accepted = conn
+        .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+        .and_then(|()| {
+            Ok(count_analysis_tables(&conn)? == ANALYSIS_TABLE_COUNT
+                || (may_be_unused && is_unused(&conn)?))
+        })
+        .map_err(|error| not_an_analysis_db(path, &error.to_string()))?;
+    if !is_accepted {
+        return Err(not_an_analysis_db(path, "its tables are missing"));
+    }
+    // The lock stays because of the locking mode.
+    conn.execute_batch("COMMIT;")?;
+    Ok(conn)
+}
+
+/// Give up the lock of [`open_checked`]. SQLite does that when the file is read the next time.
+fn share_with_others(conn: &Connection) -> Result<(), DisasmError> {
+    conn.execute_batch("PRAGMA locking_mode = NORMAL; SELECT count(*) FROM sqlite_master;")?;
+    Ok(())
 }
 
 /// Refuse to write a new analysis over a file that is something else.
 fn check_replaceable(path: &Path) -> Result<(), DisasmError> {
     match std::fs::metadata(path) {
-        Ok(meta) if meta.len() > 0 => check_is_analysis_db(path),
+        Ok(meta) if meta.len() > 0 => check_is_analysis_db(path).map(drop),
         Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(DisasmError::Sqlite(format!(
             "failed checking output_db `{}`: {error}",
             path.display()
@@ -483,4 +561,94 @@ fn run_readonly_select_raw(
         truncated: Some(truncated),
         rows_affected: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_analyzer::{BinaryFormat, Endian};
+
+    fn write_foreign(path: &Path) -> Vec<u8> {
+        Connection::open(path)
+            .and_then(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE functions (id INTEGER, body TEXT); INSERT INTO functions VALUES (1, 'mine');",
+                )
+            })
+            .expect("create a database of another program");
+        std::fs::read(path).expect("read")
+    }
+
+    fn write_analysis(path: &Path) {
+        let analysis = BinaryAnalysis {
+            format: BinaryFormat::Elf64,
+            arch: "x86_64".to_owned(),
+            bits: 64,
+            endian: Endian::Little,
+            entry_addr: 0,
+            image_base: 0,
+            sections: Vec::new(),
+            symbols: Vec::new(),
+            functions: Vec::new(),
+            instructions: Vec::new(),
+            strings: Vec::new(),
+            xrefs: Vec::new(),
+        };
+        SqlAnalysisDb::from_analysis("a.elf", &analysis, Some(path.to_path_buf())).expect("create");
+    }
+
+    #[test]
+    fn a_database_that_appears_after_the_check_is_not_changed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("new.sqlite");
+        check_replaceable(&path).expect("there is no file yet");
+        let before = write_foreign(&path);
+        open_output(&path).expect_err("the file belongs to another program");
+        assert_eq!(std::fs::read(&path).expect("read"), before);
+    }
+
+    #[test]
+    fn a_database_that_is_replaced_after_the_check_is_not_changed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("own.sqlite");
+        write_analysis(&path);
+        check_replaceable(&path).expect("it is an analysis");
+        std::fs::remove_file(&path).expect("remove");
+        let before = write_foreign(&path);
+        open_output(&path).expect_err("the file belongs to another program");
+        open_checked(&path, false).expect_err("the file belongs to another program");
+        assert_eq!(std::fs::read(&path).expect("read"), before);
+    }
+
+    #[test]
+    fn a_checked_file_cannot_be_changed_by_others_before_it_is_written() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("new.sqlite");
+        let conn = open_output(&path).expect("a new file");
+        let other = Connection::open(&path).expect("open");
+        other.busy_timeout(Duration::ZERO).expect("busy timeout");
+        let change = "CREATE TABLE mine (id INTEGER)";
+        other.execute_batch(change).expect_err("it is locked");
+        init_schema(&conn).expect("write");
+        share_with_others(&conn).expect("unlock");
+        other.execute_batch(change).expect("it is free again");
+    }
+
+    #[test]
+    fn a_copied_analysis_leaves_only_its_own_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let own = tmp.path().join("own.sqlite");
+        let copy = tmp.path().join("copy.sqlite");
+        write_analysis(&own);
+        let read_info = |mut db: SqlAnalysisDb| {
+            db.query_readonly("SELECT key, value FROM binary_info ORDER BY key")
+                .expect("query")
+                .rows
+        };
+        let copied = SqlAnalysisDb::from_existing_sqlite_db(&own, Some(copy)).expect("copy");
+        let original = SqlAnalysisDb::from_existing_sqlite_db(&own, None).expect("open");
+        assert_eq!(read_info(copied), read_info(original));
+        let files = std::fs::read_dir(tmp.path()).expect("list").count();
+        assert_eq!(files, 2, "no journal stays behind");
+    }
 }
