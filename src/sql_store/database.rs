@@ -148,24 +148,22 @@ impl SqlAnalysisDb {
                     false
                 }
             }),
-        );
+        )?;
 
-        self.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+        if let Err(err) = self.conn.authorizer(Some(move |ctx: AuthContext<'_>| {
             authorize_sqlite_action(ctx, allow_annotation_write)
-        }));
+        })) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "returning the primary authorizer installation error"
+            )]
+            let _ = self.conn.progress_handler(0, None::<fn() -> bool>);
+            return Err(err.into());
+        }
 
         let exec_res: Result<DisassemblerQueryResult, rusqlite::Error> = match access {
             SqlAccessKind::ReadOnlySelect => run_readonly_select_raw(&self.conn, sql, row_cap),
-            SqlAccessKind::AnnotationWrite { .. } => {
-                let mut stmt = match self.conn.prepare(sql) {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        self.conn
-                            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-                        self.conn.progress_handler(0, None::<fn() -> bool>);
-                        return Err(map_sqlite_exec_error(&error, &timed_out, timeout));
-                    }
-                };
+            SqlAccessKind::AnnotationWrite { .. } => self.conn.prepare(sql).and_then(|mut stmt| {
                 stmt.execute([]).map(|affected| DisassemblerQueryResult {
                     columns: vec!["rows_affected".to_owned()],
                     rows: vec![BTreeMap::from([(
@@ -175,13 +173,14 @@ impl SqlAnalysisDb {
                     truncated: Some(false),
                     rows_affected: Some(affected),
                 })
-            }
+            }),
         };
 
         // Always remove hooks before running internal PRAGMAs or returning!
-        self.conn
+        let clear_authorizer = self
+            .conn
             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-        self.conn.progress_handler(0, None::<fn() -> bool>);
+        let clear_progress = self.conn.progress_handler(0, None::<fn() -> bool>);
 
         if matches!(access, SqlAccessKind::ReadOnlySelect) {
             #[expect(
@@ -193,6 +192,8 @@ impl SqlAnalysisDb {
 
         match exec_res {
             Ok(qr) => {
+                clear_authorizer?;
+                clear_progress?;
                 if allow_annotation_write {
                     self.dirty = true;
                 }
@@ -281,14 +282,14 @@ fn harden_sqlite_connection(conn: &Connection) -> Result<(), DisasmError> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER, false)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
-    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, SQLITE_MAX_LENGTH_BYTES);
-    conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, SQLITE_MAX_SQL_LENGTH_BYTES);
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, SQLITE_MAX_LENGTH_BYTES)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, SQLITE_MAX_SQL_LENGTH_BYTES)?;
     conn.set_limit(
         Limit::SQLITE_LIMIT_COMPOUND_SELECT,
         SQLITE_MAX_COMPOUND_SELECT,
-    );
-    conn.set_limit(Limit::SQLITE_LIMIT_EXPR_DEPTH, SQLITE_MAX_EXPR_DEPTH);
-    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
+    )?;
+    conn.set_limit(Limit::SQLITE_LIMIT_EXPR_DEPTH, SQLITE_MAX_EXPR_DEPTH)?;
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
     conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA foreign_keys = ON;")?;
     Ok(())
 }
@@ -306,7 +307,7 @@ fn run_readonly_select_raw(
         ));
     }
 
-    let columns: Vec<String> = stmt.column_names().into_iter().map(str::to_owned).collect();
+    let columns: Vec<String> = stmt.column_names().map(str::to_owned).collect();
     let col_count = columns.len();
     let mut raw_rows = stmt.query([])?;
     let mut rows = Vec::new();
