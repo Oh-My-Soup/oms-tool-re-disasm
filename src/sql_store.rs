@@ -111,32 +111,30 @@ fn tokenize_sql(sql: &str) -> Result<Vec<SqlToken>, DisasmError> {
     }
 
     let bytes = sql.as_bytes();
-    let len = bytes.len();
     let mut i = 0usize;
     let mut tokens = Vec::new();
 
-    while i < len {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
+    while let Some(&byte) = bytes.get(i) {
+        if byte.is_ascii_whitespace() {
             i += 1;
             continue;
         }
 
         // Line comment `-- ...`
-        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+        if byte == b'-' && bytes.get(i + 1) == Some(&b'-') {
             i += 2;
-            while i < len && bytes[i] != b'\n' {
+            while bytes.get(i).is_some_and(|&next| next != b'\n') {
                 i += 1;
             }
             continue;
         }
 
         // Block comment `/* ... */`
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+        if byte == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i += 2;
             let mut closed = false;
-            while i + 1 < len {
-                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            while let Some(&[first, second]) = bytes.get(i..i + 2) {
+                if first == b'*' && second == b'/' {
                     i += 2;
                     closed = true;
                     break;
@@ -152,12 +150,12 @@ fn tokenize_sql(sql: &str) -> Result<Vec<SqlToken>, DisasmError> {
         }
 
         // Single-quoted string literal `'...'`
-        if b == b'\'' {
+        if byte == b'\'' {
             i += 1;
             let mut closed = false;
-            while i < len {
-                if bytes[i] == b'\'' {
-                    if i + 1 < len && bytes[i + 1] == b'\'' {
+            while let Some(&next) = bytes.get(i) {
+                if next == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
                         i += 2;
                         continue;
                     }
@@ -177,16 +175,16 @@ fn tokenize_sql(sql: &str) -> Result<Vec<SqlToken>, DisasmError> {
         }
 
         // Double-quoted or backticked identifier `"..."` / `` `...` ``
-        if b == b'"' || b == b'`' {
-            let quote = b;
+        if byte == b'"' || byte == b'`' {
+            let quote = byte;
             i += 1;
             let start = i;
             let mut ident = String::new();
             let mut closed = false;
-            while i < len {
-                if bytes[i] == quote {
-                    ident.push_str(&String::from_utf8_lossy(&bytes[start..i]));
-                    if i + 1 < len && bytes[i + 1] == quote {
+            while let Some(&next) = bytes.get(i) {
+                if next == quote {
+                    ident.push_str(&lossy_span(bytes, start, i)?);
+                    if bytes.get(i + 1) == Some(&quote) {
                         return Err(DisasmError::SqlPolicyViolation(
                             "escaped quote characters inside SQL identifiers are forbidden"
                                 .to_owned(),
@@ -208,51 +206,55 @@ fn tokenize_sql(sql: &str) -> Result<Vec<SqlToken>, DisasmError> {
         }
 
         // Bracketed identifier `[...]`
-        if b == b'[' {
+        if byte == b'[' {
             i += 1;
             let start = i;
-            while i < len && bytes[i] != b']' {
+            while bytes.get(i).is_some_and(|&next| next != b']') {
                 i += 1;
             }
-            if i >= len {
+            if i >= bytes.len() {
                 return Err(DisasmError::SqlPolicyViolation(
                     "unclosed bracketed SQL identifier `[`".to_owned(),
                 ));
             }
-            let ident = String::from_utf8_lossy(&bytes[start..i]).into_owned();
+            let ident = lossy_span(bytes, start, i)?;
             i += 1;
             tokens.push(SqlToken::Ident(ident));
             continue;
         }
 
-        if b == b';' {
+        if byte == b';' {
             tokens.push(SqlToken::Semicolon);
             i += 1;
             continue;
         }
 
-        if b == b'.' {
+        if byte == b'.' {
             tokens.push(SqlToken::Dot);
             i += 1;
             continue;
         }
 
-        if b.is_ascii_alphabetic() || b == b'_' {
+        if byte.is_ascii_alphabetic() || byte == b'_' {
             let start = i;
             i += 1;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            while bytes
+                .get(i)
+                .is_some_and(|&next| next.is_ascii_alphanumeric() || next == b'_')
+            {
                 i += 1;
             }
-            let word = String::from_utf8_lossy(&bytes[start..i]).into_owned();
+            let word = lossy_span(bytes, start, i)?;
             tokens.push(SqlToken::Word(word));
             continue;
         }
 
         // Numeric literal or operator/punctuation
-        if b.is_ascii_digit() {
+        if byte.is_ascii_digit() {
             i += 1;
-            while i < len
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
+            while bytes
+                .get(i)
+                .is_some_and(|&next| next.is_ascii_alphanumeric() || next == b'.' || next == b'_')
             {
                 i += 1;
             }
@@ -265,6 +267,13 @@ fn tokenize_sql(sql: &str) -> Result<Vec<SqlToken>, DisasmError> {
     }
 
     Ok(tokens)
+}
+
+fn lossy_span(bytes: &[u8], start: usize, end: usize) -> Result<String, DisasmError> {
+    let span = bytes.get(start..end).ok_or_else(|| {
+        DisasmError::SqlPolicyViolation("SQL token span is out of bounds".to_owned())
+    })?;
+    Ok(String::from_utf8_lossy(span).into_owned())
 }
 
 fn token_ident_str(tok: &SqlToken) -> Option<&str> {
@@ -310,7 +319,10 @@ pub fn classify_and_validate_sql(sql: &str) -> Result<SqlAccessKind, DisasmError
             "sql query contains no executable statement".to_owned(),
         ));
     }
-    if tokens.iter().any(|t| matches!(t, SqlToken::Semicolon)) {
+    if tokens
+        .iter()
+        .any(|token| matches!(token, SqlToken::Semicolon))
+    {
         return Err(DisasmError::SqlPolicyViolation(
             "multi-statement SQL queries (`;`) are forbidden".to_owned(),
         ));
@@ -337,7 +349,7 @@ pub fn classify_and_validate_sql(sql: &str) -> Result<SqlAccessKind, DisasmError
 
     match first.as_str() {
         "SELECT" | "WITH" => {
-            for tok in &tokens[1..] {
+            for tok in tokens.iter().skip(1) {
                 if let SqlToken::Word(w) = tok {
                     let up = w.to_ascii_uppercase();
                     if matches!(up.as_str(), "INSERT" | "UPDATE" | "DELETE" | "REPLACE") {
@@ -348,9 +360,9 @@ pub fn classify_and_validate_sql(sql: &str) -> Result<SqlAccessKind, DisasmError
                 }
             }
             if first == "WITH"
-                && !tokens
-                    .iter()
-                    .any(|t| matches!(t, SqlToken::Word(w) if w.eq_ignore_ascii_case("SELECT")))
+                && !tokens.iter().any(
+                    |token| matches!(token, SqlToken::Word(w) if w.eq_ignore_ascii_case("SELECT")),
+                )
             {
                 return Err(DisasmError::SqlPolicyViolation(
                     "WITH common table expression must terminate in a SELECT query".to_owned(),
@@ -495,8 +507,8 @@ impl SqlAnalysisDb {
     ) -> Result<Self, DisasmError> {
         let target_path = output_db_path.unwrap_or_else(|| existing_path.to_path_buf());
         if target_path != existing_path {
-            std::fs::copy(existing_path, &target_path).map_err(|e| {
-                DisasmError::Sqlite(format!("failed copying existing SQLite DB: {e}"))
+            std::fs::copy(existing_path, &target_path).map_err(|error| {
+                DisasmError::Sqlite(format!("failed copying existing SQLite DB: {error}"))
             })?;
         }
         let conn = Connection::open(&target_path)?;
@@ -574,12 +586,12 @@ impl SqlAnalysisDb {
             SqlAccessKind::ReadOnlySelect => run_readonly_select_raw(&self.conn, sql, row_cap),
             SqlAccessKind::AnnotationWrite { .. } => {
                 let mut stmt = match self.conn.prepare(sql) {
-                    Ok(s) => s,
-                    Err(e) => {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
                         self.conn
                             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
                         self.conn.progress_handler(0, None::<fn() -> bool>);
-                        return Err(map_sqlite_exec_error(e, &timed_out, timeout));
+                        return Err(map_sqlite_exec_error(&error, &timed_out, timeout));
                     }
                 };
                 stmt.execute([]).map(|affected| DisassemblerQueryResult {
@@ -600,6 +612,10 @@ impl SqlAnalysisDb {
         self.conn.progress_handler(0, None::<fn() -> bool>);
 
         if matches!(access, SqlAccessKind::ReadOnlySelect) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort restore; every later write path sets query_only itself"
+            )]
             let _ = self.conn.execute_batch("PRAGMA query_only = OFF;");
         }
 
@@ -610,7 +626,7 @@ impl SqlAnalysisDb {
                 }
                 Ok(qr)
             }
-            Err(e) => Err(map_sqlite_exec_error(e, &timed_out, timeout)),
+            Err(error) => Err(map_sqlite_exec_error(&error, &timed_out, timeout)),
         }
     }
 
@@ -626,15 +642,15 @@ impl SqlAnalysisDb {
         }
 
         if let Some(parent) = fallback_dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
+            std::fs::create_dir_all(parent).map_err(|error| {
                 DisasmError::Sqlite(format!(
-                    "failed to create output database parent directory: {e}"
+                    "failed to create output database parent directory: {error}"
                 ))
             })?;
         }
         if fallback_dest.exists() {
-            std::fs::remove_file(fallback_dest).map_err(|e| {
-                DisasmError::Sqlite(format!("failed to replace existing output_db: {e}"))
+            std::fs::remove_file(fallback_dest).map_err(|error| {
+                DisasmError::Sqlite(format!("failed to replace existing output_db: {error}"))
             })?;
         }
         let dest_str = fallback_dest.to_str().ok_or_else(|| {
@@ -685,7 +701,7 @@ fn authorize_sqlite_action(ctx: AuthContext<'_>, allow_annotation_write: bool) -
         AuthAction::Function { function_name } => {
             if DENIED_SQL_FUNCTIONS
                 .iter()
-                .any(|f| f.eq_ignore_ascii_case(function_name))
+                .any(|denied| denied.eq_ignore_ascii_case(function_name))
             {
                 Authorization::Deny
             } else {
@@ -703,7 +719,7 @@ fn authorize_sqlite_action(ctx: AuthContext<'_>, allow_annotation_write: bool) -
             }
             if WRITABLE_ANNOTATION_TABLES
                 .iter()
-                .any(|t| t.eq_ignore_ascii_case(table_name))
+                .any(|table| table.eq_ignore_ascii_case(table_name))
             {
                 Authorization::Allow
             } else {
@@ -715,7 +731,7 @@ fn authorize_sqlite_action(ctx: AuthContext<'_>, allow_annotation_write: bool) -
 }
 
 fn map_sqlite_exec_error(
-    err: rusqlite::Error,
+    err: &rusqlite::Error,
     timed_out: &AtomicBool,
     timeout: Duration,
 ) -> DisasmError {
@@ -725,8 +741,8 @@ fn map_sqlite_exec_error(
             timeout.as_millis()
         ));
     }
-    if let rusqlite::Error::SqliteFailure(ref f, _) = err {
-        if f.code == ErrorCode::AuthorizationForStatementDenied {
+    if let rusqlite::Error::SqliteFailure(failure, _) = err {
+        if failure.code == ErrorCode::AuthorizationForStatementDenied {
             return DisasmError::SqlPolicyViolation(format!(
                 "SQLite authorizer denied statement or trigger execution: {err}"
             ));
@@ -736,9 +752,9 @@ fn map_sqlite_exec_error(
 }
 
 fn harden_sqlite_connection(conn: &Connection) -> Result<(), DisasmError> {
-    let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER, false);
-    let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
-    let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false);
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER, false)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
     conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, SQLITE_MAX_LENGTH_BYTES);
     conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, SQLITE_MAX_SQL_LENGTH_BYTES);
     conn.set_limit(
@@ -854,7 +870,7 @@ fn init_schema(conn: &Connection) -> Result<(), DisasmError> {
 }
 
 fn u64_to_sql_i64(val: u64) -> i64 {
-    val as i64
+    val.cast_signed()
 }
 
 fn populate_from_analysis(
@@ -881,10 +897,10 @@ fn populate_from_analysis(
         ("image_base", format!("0x{:x}", analysis.image_base)),
         ("input_path", input_path_display.to_owned()),
     ];
-    for (k, v) in info_pairs {
+    for (key, value) in info_pairs {
         tx.execute(
             "INSERT INTO binary_info (key, value) VALUES (?1, ?2)",
-            params![k, v],
+            params![key, value],
         )?;
     }
 
@@ -893,15 +909,15 @@ fn populate_from_analysis(
             "INSERT INTO sections (name, addr, addr_hex, offset, size, flags, kind)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
-        for s in &analysis.sections {
+        for section in &analysis.sections {
             stmt.execute(params![
-                s.name,
-                u64_to_sql_i64(s.addr),
-                format!("0x{:x}", s.addr),
-                u64_to_sql_i64(s.offset),
-                u64_to_sql_i64(s.size),
-                s.flags,
-                s.kind,
+                section.name,
+                u64_to_sql_i64(section.addr),
+                format!("0x{:x}", section.addr),
+                u64_to_sql_i64(section.offset),
+                u64_to_sql_i64(section.size),
+                section.flags,
+                section.kind,
             ])?;
         }
     }
@@ -930,14 +946,14 @@ fn populate_from_analysis(
             "INSERT INTO functions (name, addr, addr_hex, size, section, source)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
-        for f in &analysis.functions {
+        for function in &analysis.functions {
             stmt.execute(params![
-                f.name,
-                u64_to_sql_i64(f.addr),
-                format!("0x{:x}", f.addr),
-                u64_to_sql_i64(f.size),
-                f.section,
-                f.source,
+                function.name,
+                u64_to_sql_i64(function.addr),
+                format!("0x{:x}", function.addr),
+                u64_to_sql_i64(function.size),
+                function.section,
+                function.source,
             ])?;
         }
     }
@@ -948,10 +964,13 @@ fn populate_from_analysis(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
         for insn in &analysis.instructions {
+            let size = i64::try_from(insn.size).map_err(|error| {
+                DisasmError::Sqlite(format!("instruction size out of range: {error}"))
+            })?;
             stmt.execute(params![
                 u64_to_sql_i64(insn.addr),
                 format!("0x{:x}", insn.addr),
-                insn.size as i64,
+                size,
                 insn.bytes_hex,
                 insn.mnemonic,
                 insn.operands,
@@ -967,10 +986,13 @@ fn populate_from_analysis(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         for st in &analysis.strings {
+            let length = i64::try_from(st.length).map_err(|error| {
+                DisasmError::Sqlite(format!("string length out of range: {error}"))
+            })?;
             stmt.execute(params![
                 u64_to_sql_i64(st.addr),
                 format!("0x{:x}", st.addr),
-                st.length as i64,
+                length,
                 st.encoding,
                 st.value,
                 st.section,
@@ -1030,9 +1052,8 @@ fn run_readonly_select_raw(
             let json_val = match val_ref {
                 ValueRef::Null => serde_json::Value::Null,
                 ValueRef::Integer(i) => serde_json::json!(i),
-                ValueRef::Real(f) => serde_json::Number::from_f64(f)
-                    .map(serde_json::Value::Number)
-                    .unwrap_or(serde_json::Value::Null),
+                ValueRef::Real(float) => serde_json::Number::from_f64(float)
+                    .map_or(serde_json::Value::Null, serde_json::Value::Number),
                 ValueRef::Text(bytes) => {
                     serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned())
                 }

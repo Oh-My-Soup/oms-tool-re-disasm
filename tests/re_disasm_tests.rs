@@ -2,6 +2,7 @@
 //! (RFC-0001 v5 §4.2, §4.3, §4.4 Slot 3, R13, B5, Phase 3).
 
 #![forbid(unsafe_code)]
+#![allow(clippy::let_underscore_must_use, reason = "test code")]
 
 use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
@@ -79,7 +80,7 @@ fn script_exec_cap() -> CapabilitySpec {
 // Synthetic Binary Builders (Zero Unsafe, Byte-Exact ELF64 / PE32+ / Mach-O 64)
 // ============================================================================
 
-/// Build a valid minimal ELF64 x86_64 binary containing:
+/// Build a valid minimal ELF64 `x86_64` binary containing:
 /// - `.text` at `0x401000`:
 ///   - `main` (`0x401000`, size 13): `push rbp; mov rbp, rsp; call 0x401010; xor eax, eax; pop rbp; ret`
 ///   - 3-byte `nop` alignment (`0x40100d..0x401010`)
@@ -117,14 +118,14 @@ fn build_synthetic_elf64_x86_64() -> Vec<u8> {
     symtab.push(0x12);
     symtab.push(0);
     symtab.extend_from_slice(&1u16.to_le_bytes());
-    symtab.extend_from_slice(&0x401000u64.to_le_bytes());
+    symtab.extend_from_slice(&0x40_1000u64.to_le_bytes());
     symtab.extend_from_slice(&13u64.to_le_bytes());
     // entry 2: helper (STB_LOCAL=0, STT_FUNC=2 -> st_info = 0x02, st_shndx = 1 (.text))
     symtab.extend_from_slice(&helper_str_off.to_le_bytes());
     symtab.push(0x02);
     symtab.push(0);
     symtab.extend_from_slice(&1u16.to_le_bytes());
-    symtab.extend_from_slice(&0x401010u64.to_le_bytes());
+    symtab.extend_from_slice(&0x40_1010u64.to_le_bytes());
     symtab.extend_from_slice(&6u64.to_le_bytes());
 
     // .shstrtab: "\0.text\0.rodata\0.symtab\0.strtab\0.shstrtab\0"
@@ -147,13 +148,13 @@ fn build_synthetic_elf64_x86_64() -> Vec<u8> {
     let mut img = vec![0u8; 0x80];
     let text_off = img.len();
     img.extend_from_slice(&text_code);
-    while img.len() % 16 != 0 {
+    while !img.len().is_multiple_of(16) {
         img.push(0);
     }
 
     let rodata_off = img.len();
     img.extend_from_slice(&rodata);
-    while img.len() % 8 != 0 {
+    while !img.len().is_multiple_of(8) {
         img.push(0);
     }
 
@@ -165,7 +166,7 @@ fn build_synthetic_elf64_x86_64() -> Vec<u8> {
 
     let shstrtab_off = img.len();
     img.extend_from_slice(&shstrtab);
-    while img.len() % 8 != 0 {
+    while !img.len().is_multiple_of(8) {
         img.push(0);
     }
 
@@ -202,7 +203,7 @@ fn build_synthetic_elf64_x86_64() -> Vec<u8> {
         sh_name_text,
         1,
         0x6,
-        0x401000,
+        0x40_1000,
         text_off as u64,
         text_code.len() as u64,
         0,
@@ -216,7 +217,7 @@ fn build_synthetic_elf64_x86_64() -> Vec<u8> {
         sh_name_rodata,
         1,
         0x2,
-        0x402000,
+        0x40_2000,
         rodata_off as u64,
         rodata.len() as u64,
         0,
@@ -275,7 +276,7 @@ fn build_synthetic_elf64_x86_64() -> Vec<u8> {
     img[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
     img[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
     img[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
-    img[24..32].copy_from_slice(&0x401000u64.to_le_bytes()); // e_entry
+    img[24..32].copy_from_slice(&0x40_1000u64.to_le_bytes()); // e_entry
     img[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
     img[40..48].copy_from_slice(&(shoff as u64).to_le_bytes()); // e_shoff
     img[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
@@ -289,8 +290,8 @@ fn build_synthetic_elf64_x86_64() -> Vec<u8> {
     img[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
     img[68..72].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
     img[72..80].copy_from_slice(&(text_off as u64).to_le_bytes()); // p_offset
-    img[80..88].copy_from_slice(&0x401000u64.to_le_bytes()); // p_vaddr
-    img[88..96].copy_from_slice(&0x401000u64.to_le_bytes()); // p_paddr
+    img[80..88].copy_from_slice(&0x40_1000u64.to_le_bytes()); // p_vaddr
+    img[88..96].copy_from_slice(&0x40_1000u64.to_le_bytes()); // p_paddr
     img[96..104].copy_from_slice(&(text_code.len() as u64).to_le_bytes()); // p_filesz
     img[104..112].copy_from_slice(&(text_code.len() as u64).to_le_bytes()); // p_memsz
     img[112..120].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
@@ -298,7 +299,7 @@ fn build_synthetic_elf64_x86_64() -> Vec<u8> {
     img
 }
 
-/// Build a valid minimal PE32+ x86_64 image (`MZ` + `PE\0\0` + `.text` + `.rdata`).
+/// Build a valid minimal PE32+ `x86_64` image (`MZ` + `PE\0\0` + `.text` + `.rdata`).
 fn build_synthetic_pe32_plus() -> Vec<u8> {
     let mut pe = vec![0u8; 0x300];
     pe[0..2].copy_from_slice(b"MZ");
@@ -314,7 +315,7 @@ fn build_synthetic_pe32_plus() -> Vec<u8> {
     let opt = 0x98;
     pe[opt..opt + 2].copy_from_slice(&0x020bu16.to_le_bytes()); // PE32+
     pe[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // AddressOfEntryPoint
-    pe[opt + 24..opt + 32].copy_from_slice(&0x140000000u64.to_le_bytes()); // ImageBase
+    pe[opt + 24..opt + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes()); // ImageBase
 
     // Section Table at 0x108 (2 * 40 bytes)
     let s1 = 0x108;
@@ -323,7 +324,7 @@ fn build_synthetic_pe32_plus() -> Vec<u8> {
     pe[s1 + 12..s1 + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
     pe[s1 + 16..s1 + 20].copy_from_slice(&6u32.to_le_bytes()); // SizeOfRawData
     pe[s1 + 20..s1 + 24].copy_from_slice(&0x200u32.to_le_bytes()); // PointerToRawData
-    pe[s1 + 36..s1 + 40].copy_from_slice(&0x60000020u32.to_le_bytes()); // CODE | EXECUTE | READ
+    pe[s1 + 36..s1 + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes()); // CODE | EXECUTE | READ
 
     let s2 = 0x130;
     pe[s2..s2 + 6].copy_from_slice(b".rdata");
@@ -331,7 +332,7 @@ fn build_synthetic_pe32_plus() -> Vec<u8> {
     pe[s2 + 12..s2 + 16].copy_from_slice(&0x2000u32.to_le_bytes());
     pe[s2 + 16..s2 + 20].copy_from_slice(&20u32.to_le_bytes());
     pe[s2 + 20..s2 + 24].copy_from_slice(&0x220u32.to_le_bytes());
-    pe[s2 + 36..s2 + 40].copy_from_slice(&0x40000040u32.to_le_bytes()); // INITIALIZED_DATA | READ
+    pe[s2 + 36..s2 + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes()); // INITIALIZED_DATA | READ
 
     // Raw .text at 0x200: push rbp; mov rbp, rsp; pop rbp; ret
     pe[0x200..0x206].copy_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0x5d, 0xc3]);
@@ -340,7 +341,7 @@ fn build_synthetic_pe32_plus() -> Vec<u8> {
     pe
 }
 
-/// Build a valid minimal Mach-O 64 x86_64 image (`0xfeedfacf` + `LC_SEGMENT_64` + `LC_MAIN`).
+/// Build a valid minimal Mach-O 64 `x86_64` image (`0xfeedfacf` + `LC_SEGMENT_64` + `LC_MAIN`).
 fn build_synthetic_macho64() -> Vec<u8> {
     let mut mo = vec![0u8; 0x300];
     // mach_header_64 (32 bytes)
@@ -355,7 +356,7 @@ fn build_synthetic_macho64() -> Vec<u8> {
     mo[lc..lc + 4].copy_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
     mo[lc + 4..lc + 8].copy_from_slice(&232u32.to_le_bytes());
     mo[lc + 8..lc + 14].copy_from_slice(b"__TEXT");
-    mo[lc + 24..lc + 32].copy_from_slice(&0x100000000u64.to_le_bytes()); // vmaddr
+    mo[lc + 24..lc + 32].copy_from_slice(&0x1_0000_0000u64.to_le_bytes()); // vmaddr
     mo[lc + 32..lc + 40].copy_from_slice(&0x1000u64.to_le_bytes()); // vmsize
     mo[lc + 40..lc + 48].copy_from_slice(&0u64.to_le_bytes()); // fileoff
     mo[lc + 48..lc + 56].copy_from_slice(&0x300u64.to_le_bytes()); // filesize
@@ -367,16 +368,16 @@ fn build_synthetic_macho64() -> Vec<u8> {
     let s1 = lc + 72;
     mo[s1..s1 + 6].copy_from_slice(b"__text");
     mo[s1 + 16..s1 + 22].copy_from_slice(b"__TEXT");
-    mo[s1 + 32..s1 + 40].copy_from_slice(&0x100000200u64.to_le_bytes()); // addr
+    mo[s1 + 32..s1 + 40].copy_from_slice(&0x1_0000_0200u64.to_le_bytes()); // addr
     mo[s1 + 40..s1 + 48].copy_from_slice(&6u64.to_le_bytes()); // size
     mo[s1 + 48..s1 + 52].copy_from_slice(&0x200u32.to_le_bytes()); // offset
-    mo[s1 + 64..s1 + 68].copy_from_slice(&0x80000400u32.to_le_bytes()); // S_ATTR_PURE_INSTRUCTIONS
+    mo[s1 + 64..s1 + 68].copy_from_slice(&0x8000_0400u32.to_le_bytes()); // S_ATTR_PURE_INSTRUCTIONS
 
     // section_64 #2: __cstring at lc + 152
     let s2 = lc + 152;
     mo[s2..s2 + 9].copy_from_slice(b"__cstring");
     mo[s2 + 16..s2 + 22].copy_from_slice(b"__TEXT");
-    mo[s2 + 32..s2 + 40].copy_from_slice(&0x100000220u64.to_le_bytes());
+    mo[s2 + 32..s2 + 40].copy_from_slice(&0x1_0000_0220u64.to_le_bytes());
     mo[s2 + 40..s2 + 48].copy_from_slice(&18u64.to_le_bytes());
     mo[s2 + 48..s2 + 52].copy_from_slice(&0x220u32.to_le_bytes());
     mo[s2 + 64..s2 + 68].copy_from_slice(&0x2u32.to_le_bytes()); // S_CSTRING_LITERALS
@@ -424,7 +425,10 @@ async fn manifest_descriptor_and_backends_action_validate() {
         .expect("backends action must succeed");
     assert!(!out.is_error);
     let backends = out.details_json["backends"].as_array().unwrap();
-    let ids: Vec<&str> = backends.iter().map(|b| b["id"].as_str().unwrap()).collect();
+    let ids: Vec<&str> = backends
+        .iter()
+        .map(|backend| backend["id"].as_str().unwrap())
+        .collect();
     assert_eq!(ids, vec!["native-binary", "ida", "ghidra", "binaryninja"]);
 }
 
@@ -476,10 +480,10 @@ async fn elf64_x86_64_open_sql_query_annotate_comments_and_save_output_db() {
     let fn_rows = fn_out.details_json["query"]["rows"].as_array().unwrap();
     assert_eq!(fn_rows.len(), 2);
     assert_eq!(fn_rows[0]["name"], "main");
-    assert_eq!(fn_rows[0]["addr"], 0x401000);
+    assert_eq!(fn_rows[0]["addr"], 0x40_1000);
     assert_eq!(fn_rows[0]["size"], 13);
     assert_eq!(fn_rows[1]["name"], "helper");
-    assert_eq!(fn_rows[1]["addr"], 0x401010);
+    assert_eq!(fn_rows[1]["addr"], 0x40_1010);
     assert_eq!(fn_rows[1]["size"], 6);
 
     // 3. Query strings from .rodata
@@ -521,8 +525,8 @@ async fn elf64_x86_64_open_sql_query_annotate_comments_and_save_output_db() {
         .expect("SELECT xrefs must succeed");
     let xref_rows = xref_out.details_json["query"]["rows"].as_array().unwrap();
     assert_eq!(xref_rows.len(), 1);
-    assert_eq!(xref_rows[0]["from_addr"], 0x401004);
-    assert_eq!(xref_rows[0]["to_addr"], 0x401010);
+    assert_eq!(xref_rows[0]["from_addr"], 0x40_1004);
+    assert_eq!(xref_rows[0]["to_addr"], 0x40_1010);
     assert_eq!(xref_rows[0]["kind"], "call");
     assert_eq!(xref_rows[0]["from_func"], "main");
     assert_eq!(xref_rows[0]["to_func"], "helper");
@@ -546,7 +550,7 @@ async fn elf64_x86_64_open_sql_query_annotate_comments_and_save_output_db() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|r| r["mnemonic"].as_str().unwrap())
+        .map(|row| row["mnemonic"].as_str().unwrap())
         .collect();
     assert_eq!(mnemonics, vec!["push", "mov", "call", "xor", "pop", "ret"]);
 
@@ -1470,10 +1474,16 @@ async fn h5_sqlite_zeroblob_limit_recursive_cte_timeout_preplanted_trigger_and_f
 
     let mut reopened = SqlAnalysisDb::from_existing_sqlite_db(&poisoned_db_path, None)
         .expect("reopen poisoned db");
-    let ins_sql = "INSERT INTO comments (addr, comment) VALUES (4198400, 'harmless note')";
-    let ins_access = classify_and_validate_sql(ins_sql).expect("valid comment INSERT");
+    let comment_insert = "INSERT INTO comments (addr, comment) VALUES (4198400, 'harmless note')";
+    let comment_insert_access =
+        classify_and_validate_sql(comment_insert).expect("valid comment INSERT");
     let trig_err = reopened
-        .execute_validated_sql_with_timeout(ins_sql, &ins_access, 10, Duration::from_secs(2))
+        .execute_validated_sql_with_timeout(
+            comment_insert,
+            &comment_insert_access,
+            10,
+            Duration::from_secs(2),
+        )
         .expect_err("pre-planted AFTER INSERT ON comments trigger MUST be denied by authorizer");
     assert!(
         matches!(trig_err, DisasmError::SqlPolicyViolation(_)),
@@ -1491,10 +1501,11 @@ async fn h5_sqlite_zeroblob_limit_recursive_cte_timeout_preplanted_trigger_and_f
 
     // 4. Oversized input file (> MAX_INPUT_BINARY_BYTES) rejected via metadata BEFORE std::fs::read!
     let huge_path = tmp.path().join("huge.bin");
-    let f = std::fs::File::create(&huge_path).expect("create sparse file");
-    f.set_len(MAX_INPUT_BINARY_BYTES + 1)
+    let huge_file = std::fs::File::create(&huge_path).expect("create sparse file");
+    huge_file
+        .set_len(MAX_INPUT_BINARY_BYTES + 1)
         .expect("set sparse length");
-    drop(f);
+    drop(huge_file);
 
     let tool = DisasmTool::new(DisasmToolConfig::new(tmp.path()));
     let size_err = tool

@@ -5,7 +5,7 @@
 //!
 //! # Security Guarantees
 //! - `#![forbid(unsafe_code)]`
-//! - Pure-Rust zero-unsafe ELF64, PE32+/PE32, and Mach-O 64 binary parsing + x86_64 instruction
+//! - Pure-Rust zero-unsafe ELF64, PE32+/PE32, and Mach-O 64 binary parsing + `x86_64` instruction
 //!   and cross-reference decoding.
 //! - Multi-layered SQL safety policy: read-only `SELECT` runs under `PRAGMA query_only = ON` +
 //!   `stmt.readonly()`; mutations are strictly restricted to writable annotation relations

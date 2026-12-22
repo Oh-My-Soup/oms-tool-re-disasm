@@ -2,6 +2,7 @@
 //! (RFC-0001 v5 §4.2, §4.4 Slot 3, Phase 3).
 
 #![forbid(unsafe_code)]
+#![expect(clippy::print_stderr, reason = "command line output")]
 
 use std::{env, path::PathBuf, process::ExitCode, time::Duration};
 
@@ -13,7 +14,6 @@ struct CliOptions {
     workspace_dir: PathBuf,
     default_backend: DisasmBackendKind,
     max_query_rows: Option<usize>,
-    confined: bool,
 }
 
 fn parse_cli_args<I>(args: I) -> Result<CliOptions, String>
@@ -25,7 +25,6 @@ where
     let mut workspace_dir: Option<PathBuf> = None;
     let mut default_backend = DisasmBackendKind::NativeBinary;
     let mut max_query_rows: Option<usize> = None;
-    let mut confined = false;
 
     while let Some(arg) = iter.next() {
         if arg == "--connection-epoch" {
@@ -46,34 +45,31 @@ where
             let val = iter
                 .next()
                 .ok_or_else(|| "missing value for --default-backend".to_owned())?;
-            default_backend = DisasmBackendKind::parse(&val).map_err(|e| e.to_string())?;
+            default_backend = DisasmBackendKind::parse(&val).map_err(|error| error.to_string())?;
         } else if let Some(val) = arg.strip_prefix("--default-backend=") {
-            default_backend = DisasmBackendKind::parse(val).map_err(|e| e.to_string())?;
+            default_backend = DisasmBackendKind::parse(val).map_err(|error| error.to_string())?;
         } else if arg == "--max-query-rows" {
             let val = iter
                 .next()
                 .ok_or_else(|| "missing value for --max-query-rows".to_owned())?;
             max_query_rows = Some(
                 val.parse::<usize>()
-                    .map_err(|e| format!("invalid --max-query-rows `{val}`: {e}"))?,
+                    .map_err(|error| format!("invalid --max-query-rows `{val}`: {error}"))?,
             );
         } else if let Some(val) = arg.strip_prefix("--max-query-rows=") {
             max_query_rows = Some(
                 val.parse::<usize>()
-                    .map_err(|e| format!("invalid --max-query-rows `{val}`: {e}"))?,
+                    .map_err(|error| format!("invalid --max-query-rows `{val}`: {error}"))?,
             );
-        } else if arg == "--confined" {
-            confined = true;
-        } else {
+        } else if arg != "--confined" {
             return Err(format!("unknown argument `{arg}`"));
         }
     }
 
     let workspace_dir = match workspace_dir {
         Some(dir) => dir,
-        None => {
-            env::current_dir().map_err(|e| format!("failed to determine current directory: {e}"))?
-        }
+        None => env::current_dir()
+            .map_err(|error| format!("failed to determine current directory: {error}"))?,
     };
 
     Ok(CliOptions {
@@ -81,14 +77,13 @@ where
         workspace_dir,
         default_backend,
         max_query_rows,
-        confined,
     })
 }
 
 fn parse_epoch(raw: &str) -> Result<ConnectionEpoch, String> {
     let val: u64 = raw
         .parse()
-        .map_err(|e| format!("invalid --connection-epoch `{raw}`: {e}"))?;
+        .map_err(|error| format!("invalid --connection-epoch `{raw}`: {error}"))?;
     if val == 0 {
         return Err("--connection-epoch must be >= 1".to_owned());
     }
@@ -97,7 +92,7 @@ fn parse_epoch(raw: &str) -> Result<ConnectionEpoch, String> {
 
 fn main() -> ExitCode {
     let opts = match parse_cli_args(env::args()) {
-        Ok(o) => o,
+        Ok(parsed) => parsed,
         Err(msg) => {
             eprintln!("oms-tool-re-disasm: {msg}");
             return ExitCode::from(2);
@@ -110,7 +105,6 @@ fn main() -> ExitCode {
     if let Some(rows) = opts.max_query_rows {
         config = config.with_max_query_rows(rows);
     }
-    let _confined_mode = opts.confined;
 
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()

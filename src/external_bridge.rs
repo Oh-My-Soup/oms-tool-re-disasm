@@ -6,7 +6,7 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -103,28 +103,28 @@ impl ExternalBridgeTransport for TcpNdjsonBridgeTransport {
             )
         })?;
         let host_port = normalize_tcp_host_port(raw_ep)?;
-        let payload = serde_json::to_string(&request)
-            .map_err(|e| DisasmError::Bridge(format!("failed serializing bridge request: {e}")))?;
+        let payload = serde_json::to_string(&request).map_err(|error| {
+            DisasmError::Bridge(format!("failed serializing bridge request: {error}"))
+        })?;
 
         tokio::time::timeout(timeout, async move {
-            let stream = TcpStream::connect(&host_port).await.map_err(|e| {
+            let stream = TcpStream::connect(&host_port).await.map_err(|error| {
                 DisasmError::Bridge(format!(
-                    "failed connecting to headless bridge at `{host_port}`: {e}"
+                    "failed connecting to headless bridge at `{host_port}`: {error}"
                 ))
             })?;
             let (read_half, mut write_half) = stream.into_split();
             write_half
                 .write_all(payload.as_bytes())
                 .await
-                .map_err(|e| DisasmError::Bridge(format!("bridge write error: {e}")))?;
-            write_half
-                .write_all(b"\n")
-                .await
-                .map_err(|e| DisasmError::Bridge(format!("bridge newline flush error: {e}")))?;
+                .map_err(|error| DisasmError::Bridge(format!("bridge write error: {error}")))?;
+            write_half.write_all(b"\n").await.map_err(|error| {
+                DisasmError::Bridge(format!("bridge newline flush error: {error}"))
+            })?;
             write_half
                 .flush()
                 .await
-                .map_err(|e| DisasmError::Bridge(format!("bridge flush error: {e}")))?;
+                .map_err(|error| DisasmError::Bridge(format!("bridge flush error: {error}")))?;
 
             let limited = read_half.take((MAX_BRIDGE_FRAME_BYTES + 1) as u64);
             let mut reader = BufReader::new(limited);
@@ -132,7 +132,7 @@ impl ExternalBridgeTransport for TcpNdjsonBridgeTransport {
             let n = reader
                 .read_until(b'\n', &mut buf)
                 .await
-                .map_err(|e| DisasmError::Bridge(format!("bridge read error: {e}")))?;
+                .map_err(|error| DisasmError::Bridge(format!("bridge read error: {error}")))?;
             if n == 0 {
                 return Err(DisasmError::Bridge(
                     "headless bridge closed connection before replying".to_owned(),
@@ -140,12 +140,11 @@ impl ExternalBridgeTransport for TcpNdjsonBridgeTransport {
             }
             if buf.len() > MAX_BRIDGE_FRAME_BYTES {
                 return Err(DisasmError::Bridge(format!(
-                    "headless bridge response exceeded {} byte cap",
-                    MAX_BRIDGE_FRAME_BYTES
+                    "headless bridge response exceeded {MAX_BRIDGE_FRAME_BYTES} byte cap"
                 )));
             }
-            let resp: BridgeRpcResponse = serde_json::from_slice(&buf).map_err(|e| {
-                DisasmError::Bridge(format!("malformed JSON-RPC response from bridge: {e}"))
+            let resp: BridgeRpcResponse = serde_json::from_slice(&buf).map_err(|error| {
+                DisasmError::Bridge(format!("malformed JSON-RPC response from bridge: {error}"))
             })?;
             Ok(resp)
         })
@@ -173,7 +172,23 @@ impl MockExternalBridgeTransport {
     }
 
     pub fn recorded_requests(&self) -> Vec<BridgeRpcRequest> {
-        self.requests.lock().expect("mutex not poisoned").clone()
+        self.lock_requests().clone()
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock is only poisoned by an earlier panic"
+    )]
+    fn lock_requests(&self) -> MutexGuard<'_, Vec<BridgeRpcRequest>> {
+        self.requests.lock().expect("mutex not poisoned")
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock is only poisoned by an earlier panic"
+    )]
+    fn lock_targets(&self) -> MutexGuard<'_, Vec<DisassemblerTarget>> {
+        self.canned_targets.lock().expect("mutex not poisoned")
     }
 }
 
@@ -185,17 +200,14 @@ impl ExternalBridgeTransport for MockExternalBridgeTransport {
         request: BridgeRpcRequest,
         _timeout: Duration,
     ) -> Result<BridgeRpcResponse, DisasmError> {
-        self.requests
-            .lock()
-            .expect("mutex not poisoned")
-            .push(request.clone());
+        self.lock_requests().push(request.clone());
 
         let result_val = match request.method.as_str() {
             "open" => {
                 let file = request
                     .params
                     .get("file")
-                    .and_then(|v| v.as_str())
+                    .and_then(|value| value.as_str())
                     .unwrap_or("binary");
                 let target = DisassemblerTarget {
                     id: format!("{}-1", request.backend),
@@ -204,7 +216,7 @@ impl ExternalBridgeTransport for MockExternalBridgeTransport {
                     database_path: request
                         .params
                         .get("output_db")
-                        .and_then(|v| v.as_str())
+                        .and_then(|value| value.as_str())
                         .map(str::to_owned),
                     input_path: Some(file.to_owned()),
                     runtime: Some("headless-jsonrpc".to_owned()),
@@ -215,35 +227,28 @@ impl ExternalBridgeTransport for MockExternalBridgeTransport {
                     session_id: request
                         .params
                         .get("session_id")
-                        .and_then(|v| v.as_str())
+                        .and_then(|value| value.as_str())
                         .map(str::to_owned),
                     metadata: BTreeMap::new(),
                 };
-                self.canned_targets
-                    .lock()
-                    .expect("mutex not poisoned")
-                    .push(target.clone());
-                serde_json::to_value(target).unwrap()
+                self.lock_targets().push(target.clone());
+                serde_json::to_value(target).map_err(mock_encode_error)?
             }
             "list" => {
-                let list = self
-                    .canned_targets
-                    .lock()
-                    .expect("mutex not poisoned")
-                    .clone();
-                serde_json::to_value(list).unwrap()
+                let list = self.lock_targets().clone();
+                serde_json::to_value(list).map_err(mock_encode_error)?
             }
             "query" => {
-                let q = DisassemblerQueryResult {
+                let query_result = DisassemblerQueryResult {
                     columns: vec!["name".to_owned(), "addr".to_owned()],
                     rows: vec![BTreeMap::from([
                         ("name".to_owned(), serde_json::json!("bridge_main")),
-                        ("addr".to_owned(), serde_json::json!(0x401000)),
+                        ("addr".to_owned(), serde_json::json!(0x0040_1000)),
                     ])],
                     truncated: Some(false),
                     rows_affected: None,
                 };
-                serde_json::to_value(q).unwrap()
+                serde_json::to_value(query_result).map_err(mock_encode_error)?
             }
             "execute" => {
                 let ex = DisassemblerExecutionResult {
@@ -252,7 +257,7 @@ impl ExternalBridgeTransport for MockExternalBridgeTransport {
                     stderr: None,
                     truncated: Some(false),
                 };
-                serde_json::to_value(ex).unwrap()
+                serde_json::to_value(ex).map_err(mock_encode_error)?
             }
             "save" => {
                 let ex = DisassemblerExecutionResult {
@@ -261,7 +266,7 @@ impl ExternalBridgeTransport for MockExternalBridgeTransport {
                     stderr: None,
                     truncated: Some(false),
                 };
-                serde_json::to_value(ex).unwrap()
+                serde_json::to_value(ex).map_err(mock_encode_error)?
             }
             "reset" | "close" => serde_json::json!({"ok": true}),
             other => {
@@ -286,10 +291,18 @@ impl ExternalBridgeTransport for MockExternalBridgeTransport {
     }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "passed by name to map_err, which hands over the error by value"
+)]
+fn mock_encode_error(error: serde_json::Error) -> DisasmError {
+    DisasmError::Bridge(format!("failed serializing mock bridge result: {error}"))
+}
+
 fn normalize_tcp_host_port(endpoint: &str) -> Result<String, DisasmError> {
     let trimmed = endpoint.trim();
     if trimmed.is_empty()
-        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || trimmed.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
         || trimmed.starts_with('-')
     {
         return Err(DisasmError::InvalidArgument(
@@ -348,16 +361,19 @@ pub fn verify_external_bridge_capabilities(
         return Ok(());
     }
 
-    let required_handle = backend
-        .worker_program_handle()
-        .expect("external backend always has a worker program handle");
+    let Some(required_handle) = backend.worker_program_handle() else {
+        return Err(DisasmError::ExternalCapabilityDenied(format!(
+            "external `{}` backend has no headless worker program handle",
+            backend.id()
+        )));
+    };
     let has_spawn = granted_capabilities.iter().any(|cap| match cap {
         CapabilitySpec::ProcessSpawn {
             allowed_program_handles,
             ..
         } => allowed_program_handles
             .iter()
-            .any(|h| h.as_str() == required_handle),
+            .any(|handle| handle.as_str() == required_handle),
         _ => false,
     });
     if !has_spawn {
@@ -425,8 +441,9 @@ impl ExternalDisasmBridge {
         let val = self
             .rpc_value(backend, endpoint, "open", params, timeout)
             .await?;
-        serde_json::from_value(val)
-            .map_err(|e| DisasmError::Bridge(format!("invalid target response from bridge: {e}")))
+        serde_json::from_value(val).map_err(|error| {
+            DisasmError::Bridge(format!("invalid target response from bridge: {error}"))
+        })
     }
 
     pub async fn list(
@@ -438,8 +455,8 @@ impl ExternalDisasmBridge {
         let val = self
             .rpc_value(backend, endpoint, "list", serde_json::json!({}), timeout)
             .await?;
-        serde_json::from_value(val).map_err(|e| {
-            DisasmError::Bridge(format!("invalid target list response from bridge: {e}"))
+        serde_json::from_value(val).map_err(|error| {
+            DisasmError::Bridge(format!("invalid target list response from bridge: {error}"))
         })
     }
 
@@ -460,10 +477,15 @@ impl ExternalDisasmBridge {
                 timeout,
             )
             .await?;
-        serde_json::from_value(val)
-            .map_err(|e| DisasmError::Bridge(format!("invalid query response from bridge: {e}")))
+        serde_json::from_value(val).map_err(|error| {
+            DisasmError::Bridge(format!("invalid query response from bridge: {error}"))
+        })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public signature, mirrors the fields of the bridge request"
+    )]
     pub async fn execute(
         &self,
         backend: DisasmBackendKind,
@@ -488,11 +510,15 @@ impl ExternalDisasmBridge {
                 timeout,
             )
             .await?;
-        serde_json::from_value(val).map_err(|e| {
-            DisasmError::Bridge(format!("invalid execution response from bridge: {e}"))
+        serde_json::from_value(val).map_err(|error| {
+            DisasmError::Bridge(format!("invalid execution response from bridge: {error}"))
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public signature, mirrors the fields of the bridge request"
+    )]
     pub async fn reset(
         &self,
         backend: DisasmBackendKind,
@@ -536,8 +562,9 @@ impl ExternalDisasmBridge {
                 timeout,
             )
             .await?;
-        serde_json::from_value(val)
-            .map_err(|e| DisasmError::Bridge(format!("invalid save response from bridge: {e}")))
+        serde_json::from_value(val).map_err(|error| {
+            DisasmError::Bridge(format!("invalid save response from bridge: {error}"))
+        })
     }
 
     pub async fn close(

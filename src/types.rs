@@ -169,6 +169,10 @@ pub struct BackendSummary {
 /// Capabilities advertised by a disassembler backend adapter (matching upstream `types.ts`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public serialized capability flags matching upstream types.ts"
+)]
 pub struct DisassemblerAdapterCapabilities {
     pub execution_language: String,
     pub stateful_execution: bool,

@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -57,7 +57,7 @@ impl std::fmt::Debug for DisasmToolConfig {
                 "require_script_exec_capability",
                 &self.require_script_exec_capability,
             )
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -103,9 +103,9 @@ pub fn list_disassembler_backends() -> Vec<BackendSummary> {
         DisasmBackendKind::BinaryNinja,
     ]
     .into_iter()
-    .map(|b| BackendSummary {
-        id: b.id().to_owned(),
-        label: b.label().to_owned(),
+    .map(|kind| BackendSummary {
+        id: kind.id().to_owned(),
+        label: kind.label().to_owned(),
     })
     .collect()
 }
@@ -189,13 +189,7 @@ fn validate_action_parameters(params: &DisasmInput) -> Result<(), DisasmError> {
     ];
 
     if params.action == DisasmAction::Open {
-        if params
-            .file
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
-        {
+        if params.file.as_deref().map_or("", str::trim).is_empty() {
             return Err(DisasmError::InvalidArgument(
                 "file is required for open".to_owned(),
             ));
@@ -233,8 +227,7 @@ fn validate_action_parameters(params: &DisasmInput) -> Result<(), DisasmError> {
         if params
             .session_id
             .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
+            .map_or("", str::trim)
             .is_empty()
         {
             return Err(DisasmError::InvalidArgument(
@@ -252,8 +245,7 @@ fn validate_action_parameters(params: &DisasmInput) -> Result<(), DisasmError> {
         && params
             .session_id
             .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
+            .map_or("", str::trim)
             .is_empty()
     {
         return Err(DisasmError::InvalidArgument(
@@ -267,12 +259,7 @@ fn validate_action_parameters(params: &DisasmInput) -> Result<(), DisasmError> {
         ));
     }
     if params.action == DisasmAction::Query
-        && params
-            .sql
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
+        && params.sql.as_deref().map_or("", str::trim).is_empty()
     {
         return Err(DisasmError::InvalidArgument(
             "`sql` is required for query".to_owned(),
@@ -285,12 +272,7 @@ fn validate_action_parameters(params: &DisasmInput) -> Result<(), DisasmError> {
         ));
     }
     if params.action == DisasmAction::Execute
-        && params
-            .code
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty()
+        && params.code.as_deref().map_or("", str::trim).is_empty()
     {
         return Err(DisasmError::InvalidArgument(
             "`code` is required for execute".to_owned(),
@@ -304,12 +286,7 @@ fn validate_action_parameters(params: &DisasmInput) -> Result<(), DisasmError> {
             | DisasmAction::Reset
             | DisasmAction::Save
             | DisasmAction::Close
-    ) && params
-        .target
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or("")
-        .is_empty()
+    ) && params.target.as_deref().map_or("", str::trim).is_empty()
     {
         return Err(DisasmError::InvalidArgument(format!(
             "`target` is required for {}; run open or list first",
@@ -318,6 +295,19 @@ fn validate_action_parameters(params: &DisasmInput) -> Result<(), DisasmError> {
     }
 
     Ok(())
+}
+
+fn required<'a>(value: Option<&'a str>, message: &str) -> Result<&'a str, DisasmError> {
+    value.ok_or_else(|| DisasmError::InvalidArgument(message.to_owned()))
+}
+
+fn required_target(input: &DisasmInput) -> Result<&str, DisasmError> {
+    input.target.as_deref().map(str::trim).ok_or_else(|| {
+        DisasmError::InvalidArgument(format!(
+            "`target` is required for {}; run open or list first",
+            input.action.as_str()
+        ))
+    })
 }
 
 fn validate_backend_parameters(
@@ -410,11 +400,13 @@ fn enforce_session_ownership_for_access(
     caller_session_id: Option<&str>,
     is_execute: bool,
 ) -> Result<(), DisasmError> {
-    let caller = caller_session_id.map(str::trim).filter(|s| !s.is_empty());
+    let caller = caller_session_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
 
     if let Some(current_owner) = owner_session_id.as_deref() {
         match caller {
-            Some(c) if c == current_owner => {
+            Some(owner) if owner == current_owner => {
                 // Authorized current stateful owner.
                 return Ok(());
             }
@@ -440,8 +432,8 @@ fn enforce_session_ownership_for_access(
 
     // Target is currently unowned.
     match (stateful, caller) {
-        (Some(true), Some(c)) => {
-            *owner_session_id = Some(c.to_owned());
+        (Some(true), Some(session)) => {
+            *owner_session_id = Some(session.to_owned());
             Ok(())
         }
         (Some(true), None) => Err(DisasmError::InvalidArgument(
@@ -497,9 +489,9 @@ fn canonical_workspace_root(workspace_dir: &Path) -> Result<PathBuf, DisasmError
             workspace_dir.display()
         )));
     }
-    std::fs::canonicalize(workspace_dir).map_err(|e| {
+    std::fs::canonicalize(workspace_dir).map_err(|error| {
         DisasmError::WorkspaceViolation(format!(
-            "failed to canonicalize workspace_dir `{}`: {e}",
+            "failed to canonicalize workspace_dir `{}`: {error}",
             workspace_dir.display()
         ))
     })
@@ -511,7 +503,10 @@ fn validate_path_chars(raw: &str) -> Result<(), DisasmError> {
             "path must not be empty".into(),
         ));
     }
-    if raw.bytes().any(|b| b == 0 || b == 0x1b || b < 0x20) {
+    if raw
+        .bytes()
+        .any(|byte| byte == 0 || byte == 0x1b || byte < 0x20)
+    {
         return Err(DisasmError::WorkspaceViolation(
             "path contains forbidden NUL or control characters".to_owned(),
         ));
@@ -527,27 +522,27 @@ pub fn resolve_workspace_input_path(
     validate_path_chars(raw_file)?;
     let ws_canon = canonical_workspace_root(workspace_dir)?;
     let candidate = {
-        let p = Path::new(raw_file);
-        if p.is_absolute() {
-            p.to_path_buf()
+        let path = Path::new(raw_file);
+        if path.is_absolute() {
+            path.to_path_buf()
         } else {
-            ws_canon.join(p)
+            ws_canon.join(path)
         }
     };
 
-    let resolved = std::fs::canonicalize(&candidate).map_err(|e| {
+    let resolved = std::fs::canonicalize(&candidate).map_err(|error| {
         // Distinguish outside-workspace escape attempts from missing workspace files.
         if !candidate.starts_with(&ws_canon)
             || Path::new(raw_file)
                 .components()
-                .any(|c| matches!(c, Component::ParentDir))
+                .any(|component| matches!(component, Component::ParentDir))
         {
             DisasmError::WorkspaceViolation(format!(
                 "binary path `{raw_file}` escapes authorized workspace `{}`",
                 ws_canon.display()
             ))
         } else {
-            DisasmError::NotFound(format!("input file `{raw_file}` not found: {e}"))
+            DisasmError::NotFound(format!("input file `{raw_file}` not found: {error}"))
         }
     })?;
 
@@ -635,8 +630,10 @@ pub fn resolve_workspace_output_db_path(
         })?;
     }
 
-    let canon_ancestor = std::fs::canonicalize(existing_ancestor).map_err(|e| {
-        DisasmError::WorkspaceViolation(format!("failed to canonicalize output_db ancestor: {e}"))
+    let canon_ancestor = std::fs::canonicalize(existing_ancestor).map_err(|error| {
+        DisasmError::WorkspaceViolation(format!(
+            "failed to canonicalize output_db ancestor: {error}"
+        ))
     })?;
     if !canon_ancestor.starts_with(&ws_canon) {
         return Err(DisasmError::WorkspaceViolation(format!(
@@ -650,16 +647,18 @@ pub fn resolve_workspace_output_db_path(
     for seg in missing_tail.into_iter().rev() {
         safe_parent.push(seg);
     }
-    std::fs::create_dir_all(&safe_parent).map_err(|e| {
-        DisasmError::Sqlite(format!("failed creating output_db parent directory: {e}"))
+    std::fs::create_dir_all(&safe_parent).map_err(|error| {
+        DisasmError::Sqlite(format!(
+            "failed creating output_db parent directory: {error}"
+        ))
     })?;
 
     let final_path = safe_parent.join(file_name);
     if let Ok(meta) = std::fs::symlink_metadata(&final_path) {
         if meta.file_type().is_symlink() {
-            let link_target = std::fs::canonicalize(&final_path).map_err(|e| {
+            let link_target = std::fs::canonicalize(&final_path).map_err(|error| {
                 DisasmError::WorkspaceViolation(format!(
-                    "dangling or unreadable symlink at output_db `{}`: {e}",
+                    "dangling or unreadable symlink at output_db `{}`: {error}",
                     final_path.display()
                 ))
             })?;
@@ -688,7 +687,7 @@ fn verify_script_exec_capability(
             ..
         } => allowed_program_handles
             .iter()
-            .any(|h| h.as_str() == DISASM_SCRIPT_EXEC_HANDLE),
+            .any(|handle| handle.as_str() == DISASM_SCRIPT_EXEC_HANDLE),
         _ => false,
     });
     if !granted {
@@ -723,18 +722,18 @@ fn evaluate_native_script(
         }
 
         if let Some(rest) = line.strip_prefix("set ") {
-            let Some((k, v)) = rest.split_once('=') else {
+            let Some((name, value)) = rest.split_once('=') else {
                 return Err(DisasmError::InvalidArgument(
                     "native `set` syntax: `set <name> = <json_or_text>`".to_owned(),
                 ));
             };
-            let key = k.trim().to_owned();
+            let key = name.trim().to_owned();
             if key.is_empty() {
                 return Err(DisasmError::InvalidArgument(
                     "variable name in `set` must not be empty".to_owned(),
                 ));
             }
-            let raw_val = v.trim();
+            let raw_val = value.trim();
             let parsed_val = serde_json::from_str::<serde_json::Value>(raw_val)
                 .unwrap_or_else(|_| serde_json::Value::String(raw_val.to_owned()));
             if stateful {
@@ -758,7 +757,7 @@ fn evaluate_native_script(
             last_result = val;
         } else if line == "vars" {
             let snapshot = serde_json::to_value(&entry.stateful_vars)
-                .unwrap_or(serde_json::Value::Object(Default::default()));
+                .unwrap_or(serde_json::Value::Object(serde_json::Map::default()));
             last_result = snapshot;
         } else if line == "summary" {
             let info_q = entry.db.query_readonly_with_timeout(
@@ -771,7 +770,7 @@ fn evaluate_native_script(
             let fn_count = fn_q
                 .rows
                 .first()
-                .and_then(|r| r.get("count"))
+                .and_then(|row| row.get("count"))
                 .cloned()
                 .unwrap_or(serde_json::json!(0));
             last_result = serde_json::json!({
@@ -811,7 +810,7 @@ fn format_backends(backends: &[BackendSummary]) -> String {
     }
     backends
         .iter()
-        .map(|b| format!("{}\t{}", b.id, b.label))
+        .map(|backend| format!("{}\t{}", backend.id, backend.label))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -822,37 +821,37 @@ fn format_targets(backend: &str, targets: &[DisassemblerTarget]) -> String {
     }
     targets
         .iter()
-        .map(|t| {
+        .map(|target| {
             let mut details = Vec::new();
-            if let Some(db) = &t.database_path {
+            if let Some(db) = &target.database_path {
                 details.push(format!("database={db}"));
             }
-            if let Some(inp) = &t.input_path {
+            if let Some(inp) = &target.input_path {
                 details.push(format!("input={inp}"));
             }
-            if let Some(rt) = &t.runtime {
+            if let Some(rt) = &target.runtime {
                 details.push(format!("runtime={rt}"));
             }
-            if let Some(ver) = &t.version {
+            if let Some(ver) = &target.version {
                 details.push(format!("version={ver}"));
             }
-            if let Some(proc_name) = &t.processor {
-                if let Some(bits) = t.bits {
+            if let Some(proc_name) = &target.processor {
+                if let Some(bits) = target.bits {
                     details.push(format!("processor={proc_name}/{bits}"));
                 } else {
                     details.push(format!("processor={proc_name}"));
                 }
             }
-            if let Some(pid) = t.pid {
+            if let Some(pid) = target.pid {
                 details.push(format!("pid={pid}"));
             }
-            if let Some(sess) = &t.session_id {
+            if let Some(sess) = &target.session_id {
                 details.push(format!("session={sess}"));
             }
             if details.is_empty() {
-                t.id.clone()
+                target.id.clone()
             } else {
-                format!("{}\n  {}", t.id, details.join("\n  "))
+                format!("{}\n  {}", target.id, details.join("\n  "))
             }
         })
         .collect::<Vec<_>>()
@@ -908,7 +907,7 @@ impl std::fmt::Debug for DisasmTool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DisasmTool")
             .field("config", &self.config)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -922,13 +921,21 @@ impl DisasmTool {
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock is only poisoned by an earlier panic"
+    )]
+    fn lock_registry(&self) -> MutexGuard<'_, DisasmTargetRegistry> {
+        self.registry.lock().expect("registry mutex not poisoned")
+    }
+
     /// Borrow the tool's configuration.
     pub fn config(&self) -> &DisasmToolConfig {
         &self.config
     }
 
     fn open_native_target(&self, input: &DisasmInput) -> Result<DisassemblerTarget, DisasmError> {
-        let raw_file = input.file.as_deref().expect("validated non-empty file");
+        let raw_file = required(input.file.as_deref(), "file is required for open")?;
         let resolved_input = resolve_workspace_input_path(&self.config.workspace_dir, raw_file)?;
         let resolved_output_db = match &input.output_db {
             Some(raw_db) => Some(resolve_workspace_output_db_path(
@@ -938,9 +945,9 @@ impl DisasmTool {
             None => None,
         };
 
-        let meta = std::fs::metadata(&resolved_input).map_err(|e| {
+        let meta = std::fs::metadata(&resolved_input).map_err(|error| {
             DisasmError::BinaryParse(format!(
-                "failed reading metadata for `{}`: {e}",
+                "failed reading metadata for `{}`: {error}",
                 resolved_input.display()
             ))
         })?;
@@ -959,9 +966,9 @@ impl DisasmTool {
             )));
         }
 
-        let bytes = std::fs::read(&resolved_input).map_err(|e| {
+        let bytes = std::fs::read(&resolved_input).map_err(|error| {
             DisasmError::BinaryParse(format!(
-                "failed reading binary `{}`: {e}",
+                "failed reading binary `{}`: {error}",
                 resolved_input.display()
             ))
         })?;
@@ -973,15 +980,14 @@ impl DisasmTool {
             let db = SqlAnalysisDb::from_existing_sqlite_db(&resolved_input, resolved_output_db)?;
             let db_path_str = db
                 .output_db_path()
-                .map(|p| p.to_string_lossy().into_owned());
+                .map(|path| path.to_string_lossy().into_owned());
             let info = DisassemblerTarget {
                 id: target_id.clone(),
                 backend: DisasmBackendKind::NativeBinary.id().to_owned(),
                 label: Some(
                     resolved_input
                         .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| target_id.clone()),
+                        .map_or_else(|| target_id.clone(), |n| n.to_string_lossy().into_owned()),
                 ),
                 database_path: db_path_str,
                 input_path: Some(resolved_input.to_string_lossy().into_owned()),
@@ -1000,7 +1006,7 @@ impl DisasmTool {
             let db = SqlAnalysisDb::from_analysis(&input_display, &analysis, resolved_output_db)?;
             let db_path_str = db
                 .output_db_path()
-                .map(|p| p.to_string_lossy().into_owned());
+                .map(|path| path.to_string_lossy().into_owned());
 
             let mut metadata = BTreeMap::new();
             metadata.insert(
@@ -1042,8 +1048,7 @@ impl DisasmTool {
                 label: Some(
                     resolved_input
                         .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| target_id.clone()),
+                        .map_or_else(|| target_id.clone(), |n| n.to_string_lossy().into_owned()),
                 ),
                 database_path: db_path_str,
                 input_path: Some(input_display),
@@ -1064,21 +1069,21 @@ impl DisasmTool {
                 .session_id
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|value| !value.is_empty())
                 .ok_or_else(|| {
                     DisasmError::InvalidArgument(
                         "`session_id` is required when stateful=true".to_owned(),
                     )
                 })?;
             owner_session_id = Some(sid.to_owned());
-            target_info.session_id = owner_session_id.clone();
+            target_info.session_id.clone_from(&owner_session_id);
         } else if input.session_id.is_some() {
             return Err(DisasmError::InvalidArgument(
                 "`session_id` on open requires stateful=true".to_owned(),
             ));
         }
 
-        let mut guard = self.registry.lock().expect("registry mutex not poisoned");
+        let mut guard = self.lock_registry();
         guard.native_targets.insert(
             target_id,
             NativeTargetEntry {
@@ -1095,6 +1100,10 @@ impl DisasmTool {
 #[async_trait]
 impl Tool for DisasmTool {
     fn descriptor(&self) -> ToolDescriptor {
+        #[expect(
+            clippy::expect_used,
+            reason = "the handle is a non-empty constant that always validates"
+        )]
         let root_handle =
             ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).expect("static handle valid");
 
@@ -1213,8 +1222,8 @@ impl Tool for DisasmTool {
         }
 
         let input: DisasmInput = serde_json::from_value(invocation.arguments_json.clone())
-            .map_err(|e| {
-                SdkError::InvalidArgument(format!("invalid disasm tool arguments: {e}"))
+            .map_err(|error| {
+                SdkError::InvalidArgument(format!("invalid disasm tool arguments: {error}"))
             })?;
 
         let analysis = analyze_disasm_action(&input)?;
@@ -1241,7 +1250,7 @@ impl Tool for DisasmTool {
             .backend
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|value| !value.is_empty())
         {
             Some(raw) => DisasmBackendKind::parse(raw)?,
             None => self.config.default_backend,
@@ -1265,9 +1274,9 @@ impl Tool for DisasmTool {
                 .target
                 .as_deref()
                 .map(str::trim)
-                .filter(|t| !t.is_empty())
+                .filter(|value| !value.is_empty())
                 .and_then(|target_id| {
-                    let guard = self.registry.lock().expect("registry mutex not poisoned");
+                    let guard = self.lock_registry();
                     guard
                         .external_targets
                         .get(target_id)
@@ -1335,13 +1344,13 @@ impl DisasmTool {
 
             DisasmAction::List => {
                 let targets: Vec<DisassemblerTarget> = {
-                    let guard = self.registry.lock().expect("registry mutex not poisoned");
+                    let guard = self.lock_registry();
                     guard
                         .native_targets
                         .values()
-                        .map(|e| {
-                            let mut info = e.info.clone();
-                            info.session_id = e.owner_session_id.clone();
+                        .map(|entry| {
+                            let mut info = entry.info.clone();
+                            info.session_id.clone_from(&entry.owner_session_id);
                             info
                         })
                         .collect()
@@ -1366,15 +1375,14 @@ impl DisasmTool {
             }
 
             DisasmAction::Query => {
-                let target_id = input.target.as_deref().unwrap().trim();
-                let sql = input.sql.as_deref().unwrap().trim();
-                let access = analysis
-                    .sql_access
-                    .as_ref()
-                    .expect("Query action always populates sql_access");
+                let target_id = required_target(input)?;
+                let sql = required(input.sql.as_deref(), "`sql` is required for query")?.trim();
+                let access = analysis.sql_access.as_ref().ok_or_else(|| {
+                    DisasmError::SqlPolicyViolation("query has no classified SQL access".to_owned())
+                })?;
 
                 let query_res = {
-                    let mut guard = self.registry.lock().expect("registry mutex not poisoned");
+                    let mut guard = self.lock_registry();
                     let entry = guard.native_targets.get_mut(target_id).ok_or_else(|| {
                         DisasmError::NotFound(format!("unknown native target `{target_id}`"))
                     })?;
@@ -1416,10 +1424,10 @@ impl DisasmTool {
             }
 
             DisasmAction::Execute => {
-                let target_id = input.target.as_deref().unwrap().trim();
-                let code = input.code.as_deref().unwrap();
+                let target_id = required_target(input)?;
+                let code = required(input.code.as_deref(), "`code` is required for execute")?;
                 let exec_res = {
-                    let mut guard = self.registry.lock().expect("registry mutex not poisoned");
+                    let mut guard = self.lock_registry();
                     let entry = guard.native_targets.get_mut(target_id).ok_or_else(|| {
                         DisasmError::NotFound(format!("unknown native target `{target_id}`"))
                     })?;
@@ -1457,13 +1465,17 @@ impl DisasmTool {
             }
 
             DisasmAction::Reset => {
-                let target_id = input.target.as_deref().unwrap().trim();
-                let session_id = input.session_id.as_deref().unwrap().trim();
+                let target_id = required_target(input)?;
+                let session_id = required(
+                    input.session_id.as_deref(),
+                    "`session_id` is required for reset",
+                )?
+                .trim();
                 let takeover = input.takeover.unwrap_or(false);
                 let release = input.release.unwrap_or(false);
 
                 let new_owner = {
-                    let mut guard = self.registry.lock().expect("registry mutex not poisoned");
+                    let mut guard = self.lock_registry();
                     let entry = guard.native_targets.get_mut(target_id).ok_or_else(|| {
                         DisasmError::NotFound(format!("unknown native target `{target_id}`"))
                     })?;
@@ -1506,14 +1518,14 @@ impl DisasmTool {
             }
 
             DisasmAction::Save => {
-                let target_id = input.target.as_deref().unwrap().trim();
+                let target_id = required_target(input)?;
                 let ws_canon = canonical_workspace_root(&self.config.workspace_dir)?;
                 let fallback_path = ws_canon
                     .join(".oms-disasm")
                     .join(format!("{target_id}.sqlite"));
 
                 let saved_path = {
-                    let mut guard = self.registry.lock().expect("registry mutex not poisoned");
+                    let mut guard = self.lock_registry();
                     let entry = guard.native_targets.get_mut(target_id).ok_or_else(|| {
                         DisasmError::NotFound(format!("unknown native target `{target_id}`"))
                     })?;
@@ -1560,9 +1572,9 @@ impl DisasmTool {
             }
 
             DisasmAction::Close => {
-                let target_id = input.target.as_deref().unwrap().trim();
+                let target_id = required_target(input)?;
                 {
-                    let mut guard = self.registry.lock().expect("registry mutex not poisoned");
+                    let mut guard = self.lock_registry();
                     if guard.native_targets.remove(target_id).is_none() {
                         return Err(DisasmError::NotFound(format!(
                             "unknown native target `{target_id}`"
@@ -1589,7 +1601,10 @@ impl DisasmTool {
                 })
             }
 
-            DisasmAction::Backends => unreachable!("handled prior to backend dispatch"),
+            DisasmAction::Backends => Err(DisasmError::InvalidArgument(
+                "`backends` is handled prior to backend dispatch".to_owned(),
+            )
+            .into()),
         }
     }
 
@@ -1618,7 +1633,7 @@ impl DisasmTool {
 
         match input.action {
             DisasmAction::Open => {
-                let raw_file = input.file.as_deref().unwrap();
+                let raw_file = required(input.file.as_deref(), "file is required for open")?;
                 let resolved_input =
                     resolve_workspace_input_path(&self.config.workspace_dir, raw_file)?;
                 let resolved_output_db = match &input.output_db {
@@ -1629,7 +1644,11 @@ impl DisasmTool {
                     None => None,
                 };
                 let owner_session_id = if input.stateful == Some(true) {
-                    Some(input.session_id.as_deref().unwrap().trim().to_owned())
+                    let session_id = required(
+                        input.session_id.as_deref(),
+                        "`session_id` is required when stateful=true",
+                    )?;
+                    Some(session_id.trim().to_owned())
                 } else {
                     None
                 };
@@ -1642,17 +1661,17 @@ impl DisasmTool {
                         endpoint,
                         serde_json::json!({
                             "file": resolved_input.to_string_lossy(),
-                            "output_db": resolved_output_db.as_ref().map(|p| p.to_string_lossy()),
+                            "output_db": resolved_output_db.as_ref().map(|path| path.to_string_lossy()),
                             "program": input.program,
                             "session_id": owner_session_id,
                         }),
                         timeout,
                     )
                     .await?;
-                opened.session_id = owner_session_id.clone();
+                opened.session_id.clone_from(&owner_session_id);
 
                 {
-                    let mut guard = self.registry.lock().expect("registry mutex not poisoned");
+                    let mut guard = self.lock_registry();
                     guard.external_targets.insert(
                         opened.id.clone(),
                         ExternalTargetOwnership {
@@ -1711,10 +1730,10 @@ impl DisasmTool {
             }
 
             DisasmAction::Query => {
-                let target_id = input.target.as_deref().unwrap().trim();
-                let sql = input.sql.as_deref().unwrap().trim();
+                let target_id = required_target(input)?;
+                let sql = required(input.sql.as_deref(), "`sql` is required for query")?.trim();
                 let stored_ep = {
-                    let mut guard = self.registry.lock().expect("registry mutex not poisoned");
+                    let mut guard = self.lock_registry();
                     if let Some(ext) = guard.external_targets.get_mut(target_id) {
                         enforce_session_ownership_for_access(
                             target_id,
@@ -1759,10 +1778,10 @@ impl DisasmTool {
             }
 
             DisasmAction::Execute => {
-                let target_id = input.target.as_deref().unwrap().trim();
-                let code = input.code.as_deref().unwrap();
+                let target_id = required_target(input)?;
+                let code = required(input.code.as_deref(), "`code` is required for execute")?;
                 let (stored_ep, active_owner) = {
-                    let mut guard = self.registry.lock().expect("registry mutex not poisoned");
+                    let mut guard = self.lock_registry();
                     if let Some(ext) = guard.external_targets.get_mut(target_id) {
                         enforce_session_ownership_for_access(
                             target_id,
@@ -1809,13 +1828,17 @@ impl DisasmTool {
             }
 
             DisasmAction::Reset => {
-                let target_id = input.target.as_deref().unwrap().trim();
-                let session_id = input.session_id.as_deref().unwrap().trim();
+                let target_id = required_target(input)?;
+                let session_id = required(
+                    input.session_id.as_deref(),
+                    "`session_id` is required for reset",
+                )?
+                .trim();
                 let takeover = input.takeover.unwrap_or(false);
                 let release = input.release.unwrap_or(false);
 
                 let stored_ep = {
-                    let mut guard = self.registry.lock().expect("registry mutex not poisoned");
+                    let mut guard = self.lock_registry();
                     if let Some(ext) = guard.external_targets.get_mut(target_id) {
                         apply_session_reset(
                             target_id,
@@ -1865,9 +1888,9 @@ impl DisasmTool {
             }
 
             DisasmAction::Save => {
-                let target_id = input.target.as_deref().unwrap().trim();
+                let target_id = required_target(input)?;
                 let stored_ep = {
-                    let mut guard = self.registry.lock().expect("registry mutex not poisoned");
+                    let mut guard = self.lock_registry();
                     if let Some(ext) = guard.external_targets.get_mut(target_id) {
                         enforce_session_ownership_for_access(
                             target_id,
@@ -1911,14 +1934,14 @@ impl DisasmTool {
             }
 
             DisasmAction::Close => {
-                let target_id = input.target.as_deref().unwrap().trim();
+                let target_id = required_target(input)?;
                 let stored_ep = {
-                    let mut guard = self.registry.lock().expect("registry mutex not poisoned");
+                    let mut guard = self.lock_registry();
                     guard
                         .external_targets
                         .remove(target_id)
-                        .filter(|e| e.backend == backend)
-                        .and_then(|e| e.endpoint)
+                        .filter(|ownership| ownership.backend == backend)
+                        .and_then(|ownership| ownership.endpoint)
                 };
                 self.config
                     .external_bridge
@@ -1947,7 +1970,10 @@ impl DisasmTool {
                 })
             }
 
-            DisasmAction::Backends => unreachable!("handled prior to backend dispatch"),
+            DisasmAction::Backends => Err(DisasmError::InvalidArgument(
+                "`backends` is handled prior to backend dispatch".to_owned(),
+            )
+            .into()),
         }
     }
 }
