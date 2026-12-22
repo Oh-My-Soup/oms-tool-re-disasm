@@ -2,7 +2,8 @@
 
 use std::{
     collections::BTreeMap,
-    path::Path,
+    io::ErrorKind,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering},
 };
 
@@ -194,6 +195,31 @@ impl DisasmTool {
             .get(target_id)
             .cloned()
             .ok_or_else(|| DisasmError::NotFound(format!("unknown native target `{target_id}`")))
+    }
+
+    /// A path in the workspace for a target without `output_db`. Ids start again with every start
+    /// of the tool, so the file of an earlier target can have the same name.
+    fn free_save_path(&self, target_id: &str) -> Result<PathBuf, DisasmError> {
+        for number in 1..=1000 {
+            let name = match number {
+                1 => format!(".oms-disasm/{target_id}.sqlite"),
+                _ => format!(".oms-disasm/{target_id}-{number}.sqlite"),
+            };
+            let path = resolve_workspace_output_db_path(&self.config.workspace_dir, &name)?;
+            match std::fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(path),
+                Err(error) => {
+                    return Err(DisasmError::Sqlite(format!(
+                        "failed checking `{}`: {error}",
+                        path.display()
+                    )));
+                }
+                Ok(_) => {}
+            }
+        }
+        Err(DisasmError::Sqlite(
+            "no free file name is left in `.oms-disasm`".to_owned(),
+        ))
     }
 }
 
@@ -454,11 +480,6 @@ impl DisasmTool {
 
             DisasmAction::Save => {
                 let target_id = required_target(input)?;
-                let ws_canon = canonical_workspace_root(&self.config.workspace_dir)?;
-                let fallback_path = ws_canon
-                    .join(".oms-disasm")
-                    .join(format!("{target_id}.sqlite"));
-
                 let saved_path = {
                     let entry = self.native_target(target_id)?;
                     let mut entry = lock_entry(&entry)?;
@@ -471,7 +492,11 @@ impl DisasmTool {
                         false,
                     )?;
                     entry.info.session_id = entry.owner_session_id.clone();
-                    let saved = entry.db.save(&fallback_path)?;
+                    let path = match entry.db.output_db_path() {
+                        Some(path) => path.to_path_buf(),
+                        None => self.free_save_path(target_id)?,
+                    };
+                    let saved = entry.db.save(&path)?;
                     entry.info.database_path = Some(saved.to_string_lossy().into_owned());
                     saved
                 };

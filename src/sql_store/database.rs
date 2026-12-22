@@ -255,7 +255,8 @@ impl SqlAnalysisDb {
         }
     }
 
-    /// Persist/flush the database to `dest_path` (or its configured `output_db_path`).
+    /// Write the database to `fallback_dest`, which must not exist yet, unless it is kept in a file
+    /// already. From then on it is kept in that file.
     pub fn save(&mut self, fallback_dest: &Path) -> Result<PathBuf, DisasmError> {
         self.conn.execute_batch("PRAGMA query_only = OFF;")?;
         if let Some(existing_path) = &self.output_db_path {
@@ -273,15 +274,17 @@ impl SqlAnalysisDb {
                 ))
             })?;
         }
-        if fallback_dest.exists() {
-            std::fs::remove_file(fallback_dest).map_err(|error| {
-                DisasmError::Sqlite(format!("failed to replace existing output_db: {error}"))
-            })?;
-        }
         let dest_str = fallback_dest.to_str().ok_or_else(|| {
             DisasmError::InvalidArgument("output_db path must be valid UTF-8".to_owned())
         })?;
-        self.conn.execute("VACUUM INTO ?1", params![dest_str])?;
+        // SQLite attaches the new file while it copies. Queries may never attach one.
+        self.conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 1)?;
+        let copied = self.conn.execute("VACUUM INTO ?1", params![dest_str]);
+        self.conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
+        copied?;
+        let conn = Connection::open(fallback_dest)?;
+        harden_sqlite_connection(&conn)?;
+        self.conn = conn;
         let saved = fallback_dest.to_path_buf();
         self.output_db_path = Some(saved.clone());
         self.dirty = false;

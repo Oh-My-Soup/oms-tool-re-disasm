@@ -1984,6 +1984,92 @@ async fn run(tool: &DisasmTool, args: serde_json::Value) -> Result<serde_json::V
         .map(|output| output.details_json)
 }
 
+async fn open_and_save(tool: &DisasmTool) -> (serde_json::Value, PathBuf) {
+    let opened = run(
+        tool,
+        serde_json::json!({ "action": "open", "file": "sample.elf" }),
+    )
+    .await
+    .expect("open");
+    let target = opened["target"].clone();
+    let saved = run(
+        tool,
+        serde_json::json!({ "action": "save", "target": target }),
+    )
+    .await
+    .expect("save");
+    let path = saved["execution"]["result"]["database_path"].as_str();
+    (target, PathBuf::from(path.expect("a path")))
+}
+
+fn count_comments(database: &std::path::Path) -> i64 {
+    rusqlite::Connection::open(database)
+        .and_then(|conn| conn.query_row("SELECT count(*) FROM comments", [], |row| row.get(0)))
+        .expect("count comments")
+}
+
+#[tokio::test]
+async fn a_comment_that_is_added_after_a_save_is_in_the_saved_file() {
+    let (_tmp, tool) = tool_with_sample();
+    let (target, database) = open_and_save(&tool).await;
+    run(
+        &tool,
+        serde_json::json!({
+            "action": "query",
+            "target": target,
+            "sql": "INSERT INTO comments (addr, comment) VALUES (4198400, 'added later')"
+        }),
+    )
+    .await
+    .expect("comment");
+    for action in ["save", "close"] {
+        run(
+            &tool,
+            serde_json::json!({ "action": action, "target": target }),
+        )
+        .await
+        .expect(action);
+    }
+    assert_eq!(count_comments(&database), 1);
+}
+
+#[tokio::test]
+async fn a_save_keeps_the_file_of_an_earlier_run() {
+    let (tmp, tool) = tool_with_sample();
+    let (_, first) = open_and_save(&tool).await;
+    let before = std::fs::read(&first).unwrap();
+    // A new tool counts its targets from one again.
+    let restarted = DisasmTool::new(DisasmToolConfig::new(tmp.path()));
+    let (_, second) = open_and_save(&restarted).await;
+    assert_ne!(first, second);
+    assert_eq!(std::fs::read(&first).unwrap(), before);
+    assert_eq!(count_comments(&second), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_save_does_not_follow_a_link_out_of_the_workspace() {
+    let (tmp, tool) = tool_with_sample();
+    let outside = tempfile::tempdir().expect("tempdir");
+    std::os::unix::fs::symlink(outside.path(), tmp.path().join(".oms-disasm")).unwrap();
+    let opened = run(
+        &tool,
+        serde_json::json!({ "action": "open", "file": "sample.elf" }),
+    )
+    .await
+    .expect("open");
+    let refused = run(
+        &tool,
+        serde_json::json!({ "action": "save", "target": opened["target"] }),
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(SdkError::CapabilityDenied(_))),
+        "got {refused:?}"
+    );
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
 #[tokio::test]
 async fn a_cancelled_query_ends_and_the_target_stays_usable() {
     let (_tmp, tool) = tool_with_sample();
