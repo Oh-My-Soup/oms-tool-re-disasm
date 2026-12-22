@@ -1,13 +1,16 @@
 //! Actions on targets of the native analyzer.
 
-use std::{collections::BTreeMap, sync::atomic::Ordering, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering},
+};
 
 use oms_contracts::{ContentBlock, ToolOutput};
 use oms_sdk::SdkError;
 
 use crate::{
     native_analyzer::analyze_binary_bytes,
-    sql_store::SqlAnalysisDb,
+    sql_store::{QueryGuard, SqlAnalysisDb},
     tool::{
         action::{required, required_target},
         executor::DisasmTool,
@@ -31,7 +34,11 @@ use crate::{
 pub const MAX_INPUT_BINARY_BYTES: u64 = 64 * 1024 * 1024;
 
 impl DisasmTool {
-    fn open_native_target(&self, input: &DisasmInput) -> Result<DisassemblerTarget, DisasmError> {
+    fn open_native_target(
+        &self,
+        input: &DisasmInput,
+        query_guard: &QueryGuard,
+    ) -> Result<DisassemblerTarget, DisasmError> {
         let raw_file = required(input.file.as_deref(), "file is required for open")?;
         let resolved_input = resolve_workspace_input_path(&self.config.workspace_dir, raw_file)?;
         let resolved_output_db = match &input.output_db {
@@ -180,18 +187,42 @@ impl DisasmTool {
             ));
         }
 
-        let mut guard = self.lock_registry();
-        guard.native_targets.insert(
-            target_id,
-            NativeTargetEntry {
-                info: target_info.clone(),
-                db: sql_db,
-                owner_session_id,
-                stateful_vars: BTreeMap::new(),
-            },
-        );
+        // The caller would not learn the id of the target, and nobody would close it.
+        query_guard.check_not_cancelled()?;
+        let entry = NativeTargetEntry {
+            info: target_info.clone(),
+            db: sql_db,
+            owner_session_id,
+            stateful_vars: BTreeMap::new(),
+        };
+        self.lock_registry()
+            .native_targets
+            .insert(target_id, Arc::new(Mutex::new(entry)));
         Ok(target_info)
     }
+
+    fn native_target(&self, target_id: &str) -> Result<Arc<Mutex<NativeTargetEntry>>, DisasmError> {
+        self.lock_registry()
+            .native_targets
+            .get(target_id)
+            .cloned()
+            .ok_or_else(|| DisasmError::NotFound(format!("unknown native target `{target_id}`")))
+    }
+}
+
+/// Lock a target whose state does not matter, because it is only listed or closed.
+fn lock_entry_in_any_state(entry: &Mutex<NativeTargetEntry>) -> MutexGuard<'_, NativeTargetEntry> {
+    entry.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock_entry(
+    entry: &Mutex<NativeTargetEntry>,
+) -> Result<MutexGuard<'_, NativeTargetEntry>, DisasmError> {
+    entry.lock().map_err(|error| {
+        DisasmError::Sqlite(format!(
+            "an earlier call on this target failed unexpectedly ({error}); close it and open it again"
+        ))
+    })
 }
 
 impl DisasmTool {
@@ -199,14 +230,14 @@ impl DisasmTool {
         &self,
         input: &DisasmInput,
         analysis: &DisasmActionAnalysis,
-        timeout: Duration,
+        query_guard: &QueryGuard,
     ) -> Result<ToolOutput, SdkError> {
         let backend = DisasmBackendKind::NativeBinary;
         let caps = backend.capabilities();
 
         match input.action {
             DisasmAction::Open => {
-                let opened = self.open_native_target(input)?;
+                let opened = self.open_native_target(input, query_guard)?;
                 let text = format!(
                     "Opened and analyzed {}.\n{}",
                     opened.id,
@@ -232,18 +263,21 @@ impl DisasmTool {
             }
 
             DisasmAction::List => {
-                let targets: Vec<DisassemblerTarget> = {
-                    let guard = self.lock_registry();
-                    guard
-                        .native_targets
-                        .values()
-                        .map(|entry| {
-                            let mut info = entry.info.clone();
-                            info.session_id.clone_from(&entry.owner_session_id);
-                            info
-                        })
-                        .collect()
-                };
+                let entries: Vec<_> = self
+                    .lock_registry()
+                    .native_targets
+                    .values()
+                    .cloned()
+                    .collect();
+                let targets = entries
+                    .iter()
+                    .map(|entry| {
+                        let entry = lock_entry_in_any_state(entry);
+                        let mut info = entry.info.clone();
+                        info.session_id.clone_from(&entry.owner_session_id);
+                        info
+                    })
+                    .collect::<Vec<DisassemblerTarget>>();
                 let text = format_targets(backend.id(), &targets);
                 let details_json = serde_json::json!({
                     "action": "list",
@@ -271,10 +305,9 @@ impl DisasmTool {
                 })?;
 
                 let query_res = {
-                    let mut guard = self.lock_registry();
-                    let entry = guard.native_targets.get_mut(target_id).ok_or_else(|| {
-                        DisasmError::NotFound(format!("unknown native target `{target_id}`"))
-                    })?;
+                    let entry = self.native_target(target_id)?;
+                    let mut entry = lock_entry(&entry)?;
+                    let entry = &mut *entry;
                     enforce_session_ownership_for_access(
                         target_id,
                         &mut entry.owner_session_id,
@@ -283,11 +316,11 @@ impl DisasmTool {
                         false,
                     )?;
                     entry.info.session_id = entry.owner_session_id.clone();
-                    entry.db.execute_validated_sql_with_timeout(
+                    entry.db.execute_guarded_sql(
                         sql,
                         access,
                         self.config.max_query_rows,
-                        timeout,
+                        query_guard,
                     )?
                 };
 
@@ -316,10 +349,9 @@ impl DisasmTool {
                 let target_id = required_target(input)?;
                 let code = required(input.code.as_deref(), "`code` is required for execute")?;
                 let exec_res = {
-                    let mut guard = self.lock_registry();
-                    let entry = guard.native_targets.get_mut(target_id).ok_or_else(|| {
-                        DisasmError::NotFound(format!("unknown native target `{target_id}`"))
-                    })?;
+                    let entry = self.native_target(target_id)?;
+                    let mut entry = lock_entry(&entry)?;
+                    let entry = &mut *entry;
                     enforce_session_ownership_for_access(
                         target_id,
                         &mut entry.owner_session_id,
@@ -330,7 +362,7 @@ impl DisasmTool {
                     entry.info.session_id = entry.owner_session_id.clone();
                     let is_stateful =
                         input.stateful.unwrap_or(false) || entry.owner_session_id.is_some();
-                    evaluate_native_script(entry, code, is_stateful, timeout)?
+                    evaluate_native_script(entry, code, is_stateful, query_guard)?
                 };
 
                 let text = format_execution(&exec_res);
@@ -364,10 +396,9 @@ impl DisasmTool {
                 let release = input.release.unwrap_or(false);
 
                 let new_owner = {
-                    let mut guard = self.lock_registry();
-                    let entry = guard.native_targets.get_mut(target_id).ok_or_else(|| {
-                        DisasmError::NotFound(format!("unknown native target `{target_id}`"))
-                    })?;
+                    let entry = self.native_target(target_id)?;
+                    let mut entry = lock_entry(&entry)?;
+                    let entry = &mut *entry;
                     apply_session_reset(
                         target_id,
                         &mut entry.owner_session_id,
@@ -414,10 +445,9 @@ impl DisasmTool {
                     .join(format!("{target_id}.sqlite"));
 
                 let saved_path = {
-                    let mut guard = self.lock_registry();
-                    let entry = guard.native_targets.get_mut(target_id).ok_or_else(|| {
-                        DisasmError::NotFound(format!("unknown native target `{target_id}`"))
-                    })?;
+                    let entry = self.native_target(target_id)?;
+                    let mut entry = lock_entry(&entry)?;
+                    let entry = &mut *entry;
                     enforce_session_ownership_for_access(
                         target_id,
                         &mut entry.owner_session_id,
@@ -463,10 +493,9 @@ impl DisasmTool {
             DisasmAction::Close => {
                 let target_id = required_target(input)?;
                 {
-                    let mut guard = self.lock_registry();
-                    let entry = guard.native_targets.get_mut(target_id).ok_or_else(|| {
-                        DisasmError::NotFound(format!("unknown native target `{target_id}`"))
-                    })?;
+                    let entry = self.native_target(target_id)?;
+                    let mut entry = lock_entry_in_any_state(&entry);
+                    let entry = &mut *entry;
                     // Closing destroys the owner's namespace, so it is fenced like `execute`.
                     enforce_session_ownership_for_access(
                         target_id,
@@ -475,7 +504,7 @@ impl DisasmTool {
                         input.session_id.as_deref(),
                         true,
                     )?;
-                    guard.native_targets.remove(target_id);
+                    self.lock_registry().native_targets.remove(target_id);
                 }
                 let text = format!("Closed disassembler target {target_id}.");
                 let details_json = serde_json::json!({

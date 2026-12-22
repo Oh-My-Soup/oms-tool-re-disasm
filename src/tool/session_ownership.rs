@@ -1,6 +1,9 @@
 //! Open targets and the session that owns each of them.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
 use crate::{
     sql_store::SqlAnalysisDb,
@@ -22,7 +25,8 @@ pub(super) struct ExternalTargetOwnership {
 
 #[derive(Default)]
 pub(super) struct DisasmTargetRegistry {
-    pub(super) native_targets: BTreeMap<String, NativeTargetEntry>,
+    /// Each target has a lock of its own, so that a long query on one does not block the others.
+    pub(super) native_targets: BTreeMap<String, Arc<Mutex<NativeTargetEntry>>>,
     pub(super) external_targets: BTreeMap<String, ExternalTargetOwnership>,
 }
 

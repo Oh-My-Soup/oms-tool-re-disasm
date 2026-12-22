@@ -330,6 +330,9 @@ pub enum DisasmError {
     #[error("external bridge capability denied: {0}")]
     ExternalCapabilityDenied(String),
 
+    #[error("cancelled: {0}")]
+    Cancelled(String),
+
     #[error("binary parse error: {0}")]
     BinaryParse(String),
 
@@ -362,6 +365,7 @@ impl From<DisasmError> for SdkError {
                 SdkError::InvalidArgument(msg)
             }
             DisasmError::NotFound(msg) => SdkError::NotFound(msg),
+            DisasmError::Cancelled(msg) => SdkError::Cancelled(msg),
             DisasmError::WorkspaceViolation(msg)
             | DisasmError::SqlPolicyViolation(msg)
             | DisasmError::ScriptExecDenied(msg)

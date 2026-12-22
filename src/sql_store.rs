@@ -6,6 +6,7 @@ mod database;
 mod policy;
 mod schema;
 
+pub(crate) use database::QueryGuard;
 pub use database::{
     SQLITE_MAX_COMPOUND_SELECT, SQLITE_MAX_EXPR_DEPTH, SQLITE_MAX_LENGTH_BYTES,
     SQLITE_MAX_SQL_LENGTH_BYTES, SqlAnalysisDb,

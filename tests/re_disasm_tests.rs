@@ -1965,3 +1965,62 @@ fn a_result_ends_before_it_has_too_many_bytes() {
         .expect_err("not even one row fits");
     assert!(error.to_string().contains("substr()"), "got {error}");
 }
+
+/// A tool in a workspace that contains `sample.elf`.
+fn tool_with_sample() -> (tempfile::TempDir, DisasmTool) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        tmp.path().join("sample.elf"),
+        build_synthetic_elf64_x86_64(),
+    )
+    .unwrap();
+    let tool = DisasmTool::new(DisasmToolConfig::new(tmp.path()));
+    (tmp, tool)
+}
+
+async fn run(tool: &DisasmTool, args: serde_json::Value) -> Result<serde_json::Value, SdkError> {
+    tool.execute(make_invocation(1, args), make_ctx(1))
+        .await
+        .map(|output| output.details_json)
+}
+
+#[tokio::test]
+async fn a_cancelled_query_ends_and_the_target_stays_usable() {
+    let (_tmp, tool) = tool_with_sample();
+    let opened = run(
+        &tool,
+        serde_json::json!({ "action": "open", "file": "sample.elf" }),
+    )
+    .await
+    .expect("open");
+    let (cancel, signal) = CancelSignal::channel();
+    let mut ctx = make_ctx(2);
+    ctx.cancel = signal;
+    let endless = tool.execute(
+        make_invocation(
+            2,
+            serde_json::json!({
+                "action": "query",
+                "target": opened["target"],
+                "timeout": 5,
+                "sql": "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n) SELECT count(*) FROM n"
+            }),
+        ),
+        ctx,
+    );
+    let (result, ()) = tokio::join!(endless, async {
+        cancel.send(true).expect("the call listens");
+    });
+    assert!(
+        matches!(&result, Err(SdkError::Cancelled(_))),
+        "got {result:?}"
+    );
+    run(
+        &tool,
+        serde_json::json!({
+            "action": "query", "target": opened["target"], "sql": "SELECT count(*) FROM functions"
+        }),
+    )
+    .await
+    .expect("the next query");
+}

@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use oms_sdk::CancelSignal;
 use rusqlite::{
     Connection, ErrorCode, OpenFlags,
     config::DbConfig,
@@ -46,6 +47,34 @@ const DEFAULT_SQL_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Most bytes of values in one result. The number of rows is limited too, but a value can have 4 MiB
 /// and a row many values.
 const MAX_RESULT_BYTES: usize = 512 * 1024;
+
+/// When a query stops before it is finished.
+#[derive(Clone)]
+pub(crate) struct QueryGuard {
+    timeout: Duration,
+    deadline: Instant,
+    cancel: CancelSignal,
+}
+
+impl QueryGuard {
+    /// Starts the time now. Several queries can share it.
+    pub(crate) fn new(timeout: Duration, cancel: CancelSignal) -> Self {
+        Self {
+            timeout,
+            deadline: Instant::now() + timeout,
+            cancel,
+        }
+    }
+
+    pub(crate) fn check_not_cancelled(&self) -> Result<(), DisasmError> {
+        if self.cancel.is_cancelled() {
+            return Err(DisasmError::Cancelled(
+                "disasm call cancelled while it was running".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// SQLite-backed relational database for an opened binary target.
 pub struct SqlAnalysisDb {
@@ -131,6 +160,18 @@ impl SqlAnalysisDb {
         max_rows: usize,
         timeout: Duration,
     ) -> Result<DisassemblerQueryResult, DisasmError> {
+        let guard = QueryGuard::new(timeout, CancelSignal::never());
+        self.execute_guarded_sql(sql, access, max_rows, &guard)
+    }
+
+    /// Like [`Self::execute_validated_sql_with_timeout`], and stops when the call is cancelled.
+    pub(crate) fn execute_guarded_sql(
+        &mut self,
+        sql: &str,
+        access: &SqlAccessKind,
+        max_rows: usize,
+        guard: &QueryGuard,
+    ) -> Result<DisassemblerQueryResult, DisasmError> {
         let row_cap = max_rows.max(1);
         let allow_annotation_write = matches!(access, SqlAccessKind::AnnotationWrite { .. });
 
@@ -146,7 +187,9 @@ impl SqlAnalysisDb {
         // Install strict SQLite authorizer & progress_handler deadline guard BEFORE prepare/step.
         let timed_out = Arc::new(AtomicBool::new(false));
         let timed_out_flag = Arc::clone(&timed_out);
-        let deadline = Instant::now() + timeout;
+        let QueryGuard {
+            deadline, cancel, ..
+        } = guard.clone();
         self.conn.progress_handler(
             4_096,
             Some(move || {
@@ -154,7 +197,7 @@ impl SqlAnalysisDb {
                     timed_out_flag.store(true, Ordering::SeqCst);
                     true
                 } else {
-                    false
+                    cancel.is_cancelled()
                 }
             }),
         )?;
@@ -208,7 +251,7 @@ impl SqlAnalysisDb {
                 }
                 Ok(qr)
             }
-            Err(error) => Err(map_sqlite_exec_error(&error, &timed_out, timeout)),
+            Err(error) => Err(map_sqlite_exec_error(&error, &timed_out, guard)),
         }
     }
 
@@ -256,28 +299,39 @@ impl SqlAnalysisDb {
         sql: &str,
         timeout: Duration,
     ) -> Result<DisassemblerQueryResult, DisasmError> {
+        self.query_readonly_guarded(sql, &QueryGuard::new(timeout, CancelSignal::never()))
+    }
+
+    pub(crate) fn query_readonly_guarded(
+        &mut self,
+        sql: &str,
+        guard: &QueryGuard,
+    ) -> Result<DisassemblerQueryResult, DisasmError> {
         let access = classify_and_validate_sql(sql)?;
         if !matches!(access, SqlAccessKind::ReadOnlySelect) {
             return Err(DisasmError::SqlPolicyViolation(
                 "expected read-only SELECT query".to_owned(),
             ));
         }
-        self.execute_validated_sql_with_timeout(sql, &access, DEFAULT_MAX_QUERY_ROWS, timeout)
+        self.execute_guarded_sql(sql, &access, DEFAULT_MAX_QUERY_ROWS, guard)
     }
 }
 
 fn map_sqlite_exec_error(
     err: &rusqlite::Error,
     timed_out: &AtomicBool,
-    timeout: Duration,
+    guard: &QueryGuard,
 ) -> DisasmError {
     if timed_out.load(Ordering::SeqCst) {
         return DisasmError::Sqlite(format!(
             "SQL query timed out after {}ms",
-            timeout.as_millis()
+            guard.timeout.as_millis()
         ));
     }
     if let rusqlite::Error::SqliteFailure(failure, _) = err {
+        if failure.code == ErrorCode::OperationInterrupted {
+            return DisasmError::Cancelled("SQL query cancelled while it was running".to_owned());
+        }
         if failure.code == ErrorCode::AuthorizationForStatementDenied {
             return DisasmError::SqlPolicyViolation(format!(
                 "SQLite authorizer denied statement or trigger execution: {err}"

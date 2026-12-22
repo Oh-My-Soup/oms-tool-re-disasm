@@ -15,6 +15,7 @@ use serde::Deserialize as _;
 
 use crate::{
     external_bridge::{ExternalDisasmBridge, verify_external_bridge_capabilities},
+    sql_store::QueryGuard,
     tool::{
         action::{
             analyze_disasm_action, clamp_timeout_secs, list_disassembler_backends,
@@ -303,7 +304,7 @@ impl Tool for DisasmTool {
     async fn execute(
         &self,
         invocation: ToolInvocation,
-        ctx: ToolExecutionContext,
+        mut ctx: ToolExecutionContext,
     ) -> Result<ToolOutput, SdkError> {
         if ctx.cancel.is_cancelled() {
             return Err(SdkError::Cancelled(
@@ -378,9 +379,13 @@ impl Tool for DisasmTool {
                 effective_endpoint,
                 &invocation.granted_capabilities,
             )?;
-            return self
-                .execute_external_backend(backend, &input, &analysis, timeout, &ctx)
-                .await;
+            let mut cancel = ctx.cancel.clone();
+            return tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(cancelled_while_running()),
+                result =
+                    self.execute_external_backend(backend, &input, &analysis, timeout, &ctx) => result,
+            };
         }
 
         ctx.progress
@@ -391,6 +396,27 @@ impl Tool for DisasmTool {
             )
             .await?;
 
-        self.execute_native_backend(&input, &analysis, timeout)
+        // Analyzing a file and long queries need seconds of processor time. On a thread of their own
+        // they do not hold up other calls, and a cancel is seen.
+        let tool = self.clone();
+        let cancel = ctx.cancel.clone();
+        let running = tokio::task::spawn_blocking(move || {
+            let guard = QueryGuard::new(timeout, cancel);
+            guard.check_not_cancelled()?;
+            tool.execute_native_backend(&input, &analysis, &guard)
+        });
+        tokio::select! {
+            biased;
+            () = ctx.cancel.cancelled() => Err(cancelled_while_running()),
+            result = running => result.unwrap_or_else(|error| {
+                Err(SdkError::Internal(format!("disasm call failed: {error}")))
+            }),
+        }
     }
+}
+
+fn cancelled_while_running() -> SdkError {
+    SdkError::Cancelled(
+        "disasm call cancelled while it was running; a change that it made can be kept".to_owned(),
+    )
 }

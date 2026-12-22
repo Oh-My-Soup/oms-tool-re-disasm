@@ -1,8 +1,9 @@
 //! The small expression language that `execute` accepts on the native backend.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::collections::BTreeMap;
 
 use crate::{
+    sql_store::QueryGuard,
     tool::session_ownership::NativeTargetEntry,
     types::{DisasmError, DisassemblerExecutionResult},
 };
@@ -11,7 +12,7 @@ pub(super) fn evaluate_native_script(
     entry: &mut NativeTargetEntry,
     code: &str,
     stateful: bool,
-    timeout: Duration,
+    guard: &QueryGuard,
 ) -> Result<DisassemblerExecutionResult, DisasmError> {
     let mut ephemeral_vars = BTreeMap::new();
     let mut stdout_lines = Vec::new();
@@ -62,13 +63,12 @@ pub(super) fn evaluate_native_script(
                 .unwrap_or(serde_json::Value::Object(serde_json::Map::default()));
             last_result = snapshot;
         } else if line == "summary" {
-            let info_q = entry.db.query_readonly_with_timeout(
-                "SELECT key, value FROM binary_info ORDER BY key",
-                timeout,
-            )?;
+            let info_q = entry
+                .db
+                .query_readonly_guarded("SELECT key, value FROM binary_info ORDER BY key", guard)?;
             let fn_q = entry
                 .db
-                .query_readonly_with_timeout("SELECT COUNT(*) AS count FROM functions", timeout)?;
+                .query_readonly_guarded("SELECT COUNT(*) AS count FROM functions", guard)?;
             let fn_count = fn_q
                 .rows
                 .first()
@@ -84,7 +84,7 @@ pub(super) fn evaluate_native_script(
             });
             stdout_lines.push(format!("target={} functions={}", entry.info.id, fn_count));
         } else if let Some(sql) = line.strip_prefix("sql ") {
-            let qr = entry.db.query_readonly_with_timeout(sql, timeout)?;
+            let qr = entry.db.query_readonly_guarded(sql, guard)?;
             stdout_lines.push(format!("{} rows", qr.rows.len()));
             last_result = serde_json::to_value(qr).unwrap_or(serde_json::Value::Null);
         } else {
