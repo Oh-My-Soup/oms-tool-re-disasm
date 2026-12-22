@@ -352,8 +352,8 @@ const ANALYSIS_TABLE_COUNT: i64 = 7;
 /// Refuse a file that is no analysis database, before anything in it is changed. Projects often
 /// contain other SQLite databases.
 fn check_is_analysis_db(path: &Path) -> Result<(), DisasmError> {
-    let count_tables = || -> Result<i64, rusqlite::Error> {
-        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?.query_row(
+    let count_tables = |flags| -> Result<i64, rusqlite::Error> {
+        Connection::open_with_flags(path, flags)?.query_row(
             &format!(
                 "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ({ANALYSIS_TABLES})"
             ),
@@ -361,7 +361,19 @@ fn check_is_analysis_db(path: &Path) -> Result<(), DisasmError> {
             |row| row.get(0),
         )
     };
-    let reason = match count_tables() {
+    let count = count_tables(OpenFlags::SQLITE_OPEN_READ_ONLY).or_else(|error| {
+        let was_interrupted = error.sqlite_error().is_some_and(|error| {
+            error.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+        });
+        // A program ended in the middle of a change. Nobody can read the file before SQLite has
+        // undone that change, and for this it has to write.
+        if was_interrupted {
+            count_tables(OpenFlags::SQLITE_OPEN_READ_WRITE)
+        } else {
+            Err(error)
+        }
+    });
+    let reason = match count {
         Ok(ANALYSIS_TABLE_COUNT) => return Ok(()),
         Ok(_) => "its tables are missing".to_owned(),
         Err(error) => error.to_string(),

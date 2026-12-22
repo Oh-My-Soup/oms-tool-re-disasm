@@ -1948,6 +1948,41 @@ fn a_database_that_is_no_analysis_is_refused_and_not_changed() {
     SqlAnalysisDb::from_analysis("a.elf", &analysis, Some(own)).expect("replace");
 }
 
+/// The files of a database whose program ended in the middle of a large change.
+fn copy_of_interrupted_change(original: &std::path::Path, copy: &std::path::Path) {
+    let conn = rusqlite::Connection::open(original).expect("open");
+    // A small cache makes SQLite write into the file before the commit.
+    conn.execute_batch(
+        "PRAGMA cache_size = 1; PRAGMA cache_spill = 1; BEGIN;
+         WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < 5000)
+         INSERT INTO comments (addr, comment) SELECT x, printf('%.*c', 200, 'a') FROM n;",
+    )
+    .expect("change");
+    let journal = |path: &std::path::Path| {
+        let mut name = path.as_os_str().to_owned();
+        name.push("-journal");
+        PathBuf::from(name)
+    };
+    std::fs::copy(original, copy).expect("copy");
+    std::fs::copy(journal(original), journal(copy)).expect("copy the journal");
+}
+
+#[test]
+fn an_analysis_can_be_opened_after_an_interrupted_change() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let analysis = analyze_binary_bytes(&build_synthetic_elf64_x86_64()).expect("analyze");
+    let original = tmp.path().join("original.sqlite");
+    SqlAnalysisDb::from_analysis("a.elf", &analysis, Some(original.clone())).expect("create");
+    let interrupted = tmp.path().join("interrupted.sqlite");
+    copy_of_interrupted_change(&original, &interrupted);
+
+    let mut db = SqlAnalysisDb::from_existing_sqlite_db(&interrupted, None).expect("open");
+    let comments = db
+        .query_readonly("SELECT count(*) AS n FROM comments")
+        .expect("query");
+    assert_eq!(comments.rows[0]["n"], 0, "the change is undone");
+}
+
 #[test]
 fn a_result_ends_before_it_has_too_many_bytes() {
     let analysis = analyze_binary_bytes(&build_synthetic_elf64_x86_64()).expect("analyze");
