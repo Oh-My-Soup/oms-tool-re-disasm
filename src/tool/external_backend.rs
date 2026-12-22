@@ -83,6 +83,22 @@ impl DisasmTool {
 
                 {
                     let mut guard = self.lock_registry();
+                    // The bridge chooses the id. It must not replace the record of a target that
+                    // another bridge or session uses.
+                    if let Some(known) = guard.external_targets.get(&opened.id) {
+                        let is_same_bridge =
+                            known.backend == backend && known.endpoint.as_deref() == endpoint;
+                        let is_same_owner = known.owner_session_id.is_none()
+                            || known.owner_session_id == owner_session_id;
+                        if !is_same_bridge || !is_same_owner {
+                            return Err(DisasmError::Bridge(format!(
+                                "the {} bridge opened the file as target `{}`, but that id is already used by a target of another bridge or session",
+                                backend.id(),
+                                opened.id
+                            ))
+                            .into());
+                        }
+                    }
                     guard.external_targets.insert(
                         opened.id.clone(),
                         ExternalTargetOwnership {
@@ -248,20 +264,16 @@ impl DisasmTool {
                 let takeover = input.takeover.unwrap_or(false);
                 let release = input.release.unwrap_or(false);
 
-                let stored_ep = {
-                    let mut guard = self.lock_registry();
-                    if let Some(ext) = guard.external_targets.get_mut(target_id) {
+                let (stored_ep, new_owner) = {
+                    let guard = self.lock_registry();
+                    if let Some(ext) = guard.external_targets.get(target_id) {
+                        let mut owner = ext.owner_session_id.clone();
                         apply_session_reset(
-                            target_id,
-                            &mut ext.owner_session_id,
-                            None,
-                            session_id,
-                            takeover,
-                            release,
+                            target_id, &mut owner, None, session_id, takeover, release,
                         )?;
-                        ext.endpoint.clone()
+                        (ext.endpoint.clone(), Some(owner))
                     } else {
-                        None
+                        (None, None)
                     }
                 };
                 self.config
@@ -276,6 +288,13 @@ impl DisasmTool {
                         timeout,
                     )
                     .await?;
+                // Only now has the bridge reset the namespace, so only now does it change hands.
+                if let Some(new_owner) = new_owner {
+                    let mut guard = self.lock_registry();
+                    if let Some(ext) = guard.external_targets.get_mut(target_id) {
+                        ext.owner_session_id = new_owner;
+                    }
+                }
                 let text = if release {
                     "Execution namespace reset and released.".to_owned()
                 } else {

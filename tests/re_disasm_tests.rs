@@ -1069,22 +1069,23 @@ async fn stateful_session_ownership_fencing_blocks_foreign_allows_takeover_and_r
     );
 }
 
-/// Bridge that answers like [`MockExternalBridgeTransport`], but can refuse to close targets.
+/// Bridge that answers like [`MockExternalBridgeTransport`], but can refuse to close and reset targets.
 #[derive(Default)]
-struct RefusingCloseTransport {
+struct RefusingTransport {
     inner: MockExternalBridgeTransport,
-    refuse_close: AtomicBool,
+    refuses: AtomicBool,
 }
 
 #[async_trait]
-impl ExternalBridgeTransport for RefusingCloseTransport {
+impl ExternalBridgeTransport for RefusingTransport {
     async fn send_rpc(
         &self,
         endpoint: Option<&str>,
         request: BridgeRpcRequest,
         timeout: Duration,
     ) -> Result<BridgeRpcResponse, DisasmError> {
-        let refused = request.method == "close" && self.refuse_close.load(Ordering::Relaxed);
+        let refused = matches!(request.method.as_str(), "close" | "reset")
+            && self.refuses.load(Ordering::Relaxed);
         let mut response = self.inner.send_rpc(endpoint, request, timeout).await?;
         if refused {
             response.result = None;
@@ -1105,7 +1106,7 @@ async fn external_target_keeps_its_owner_until_the_bridge_has_closed_it() {
         build_synthetic_elf64_x86_64(),
     )
     .unwrap();
-    let transport = Arc::new(RefusingCloseTransport::default());
+    let transport = Arc::new(RefusingTransport::default());
     let bridge = Arc::new(ExternalDisasmBridge::new(Arc::clone(&transport) as _));
     let tool = DisasmTool::new(DisasmToolConfig::new(tmp.path()).with_external_bridge(bridge));
 
@@ -1172,8 +1173,8 @@ async fn external_target_keeps_its_owner_until_the_bridge_has_closed_it() {
     }
     assert_eq!(sent_closes(), 0);
 
-    // The bridge refuse_close to close, so the target is still open and still owned.
-    transport.refuse_close.store(true, Ordering::Relaxed);
+    // The bridge refuses to close, so the target is still open and still owned.
+    transport.refuses.store(true, Ordering::Relaxed);
     run(304, close_as("ida", Some("agent-A")))
         .await
         .expect_err("the bridge error must be reported");
@@ -1190,7 +1191,7 @@ async fn external_target_keeps_its_owner_until_the_bridge_has_closed_it() {
     .await;
     assert!(is_conflict(&foreign_execute), "got {foreign_execute:?}");
 
-    transport.refuse_close.store(false, Ordering::Relaxed);
+    transport.refuses.store(false, Ordering::Relaxed);
     run(306, close_as("ida", Some("agent-A")))
         .await
         .expect("the owner may close its target");
@@ -2136,4 +2137,59 @@ async fn the_number_of_open_targets_is_limited() {
     .await
     .expect("close");
     open().await.expect("a place is free again");
+}
+
+#[tokio::test]
+async fn an_external_target_changes_its_owner_only_when_the_bridge_agrees() {
+    let (tmp, _) = tool_with_sample();
+    let transport = Arc::new(RefusingTransport::default());
+    let bridge = Arc::new(ExternalDisasmBridge::new(Arc::clone(&transport) as _));
+    let tool = DisasmTool::new(DisasmToolConfig::new(tmp.path()).with_external_bridge(bridge));
+    let endpoints = ["tcp://127.0.0.1:19996", "tcp://127.0.0.1:19997"];
+    let mut caps = vec![script_exec_cap()];
+    caps.extend(endpoints.map(|origin| CapabilitySpec::NetworkConnect {
+        origin: origin.to_owned(),
+        protocol: NetworkProtocol::Tcp,
+        redirect_policy: RedirectPolicy::DenyAll,
+    }));
+    let call = |args: serde_json::Value| {
+        tool.execute(
+            make_invocation_with_caps(1, args, caps.clone()),
+            make_ctx(1),
+        )
+    };
+    let open = |endpoint: &str, session: &str| {
+        call(serde_json::json!({
+            "action": "open", "backend": "ida", "endpoint": endpoint, "file": "sample.elf",
+            "stateful": true, "session_id": session
+        }))
+    };
+    let execute_as_owner = || {
+        call(serde_json::json!({
+            "action": "execute", "backend": "ida", "target": "ida-1", "code": "print(1)",
+            "session_id": "agent-A"
+        }))
+    };
+    open(endpoints[0], "agent-A").await.expect("open");
+
+    // Another bridge, and the same bridge for another session, answer with the same id.
+    for (endpoint, session) in [(endpoints[1], "agent-A"), (endpoints[0], "agent-B")] {
+        let refused = open(endpoint, session).await;
+        assert!(
+            matches!(&refused, Err(SdkError::Internal(message)) if message.contains("ida-1")),
+            "got {refused:?}"
+        );
+    }
+    execute_as_owner().await.expect("the owner is the same");
+
+    transport.refuses.store(true, Ordering::Relaxed);
+    call(serde_json::json!({
+        "action": "reset", "backend": "ida", "target": "ida-1", "session_id": "agent-B",
+        "takeover": true
+    }))
+    .await
+    .expect_err("the bridge refuses");
+    execute_as_owner()
+        .await
+        .expect("the owner is still the same");
 }
