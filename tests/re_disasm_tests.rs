@@ -28,7 +28,7 @@ use oms_sdk::{
 use oms_tool_re_disasm::{
     BridgeRpcError, BridgeRpcRequest, BridgeRpcResponse, DISASM_SCRIPT_EXEC_HANDLE, DISASM_TOOL_ID,
     DisasmAction, DisasmError, DisasmInput, DisasmTool, DisasmToolConfig, ExternalBridgeTransport,
-    ExternalDisasmBridge, IDA_WORKER_HANDLE, MODULE_ID, MockExternalBridgeTransport,
+    ExternalDisasmBridge, IDA_WORKER_HANDLE, MODULE_ID, MockExternalBridgeTransport, SqlAnalysisDb,
     analyze_binary_bytes, analyze_disasm_action, module_manifest_toml,
 };
 use oms_wire::{WireDeadlines, WireLimits};
@@ -1172,7 +1172,7 @@ async fn external_target_keeps_its_owner_until_the_bridge_has_closed_it() {
     }
     assert_eq!(sent_closes(), 0);
 
-    // The bridge refuses to close, so the target is still open and still owned.
+    // The bridge refuse_close to close, so the target is still open and still owned.
     transport.refuse_close.store(true, Ordering::Relaxed);
     run(304, close_as("ida", Some("agent-A")))
         .await
@@ -1529,11 +1529,11 @@ async fn confined_protobuf_stdio_rpc_server_roundtrip() {
 }
 
 // ============================================================================
-// Security Regression Tests (H3, H4, H5, M1)
+// Security tests
 // ============================================================================
 
 #[tokio::test]
-async fn h3_tcp_bridge_bounds_unterminated_stream_before_oom() {
+async fn tcp_bridge_bounds_unterminated_stream_before_oom() {
     use oms_tool_re_disasm::{
         BridgeRpcRequest, DisasmBackendKind, DisasmError, ExternalBridgeTransport,
         MAX_BRIDGE_FRAME_BYTES, TcpNdjsonBridgeTransport,
@@ -1584,7 +1584,7 @@ async fn h3_tcp_bridge_bounds_unterminated_stream_before_oom() {
 }
 
 #[tokio::test]
-async fn h4_stored_external_endpoint_enforces_network_connect_on_followup_calls() {
+async fn stored_external_endpoint_enforces_network_connect_on_followup_calls() {
     use oms_contracts::{NetworkProtocol, RedirectPolicy, ResourceHandleId};
     use oms_tool_re_disasm::{
         ExternalDisasmBridge, GHIDRA_WORKER_HANDLE, MockExternalBridgeTransport,
@@ -1673,11 +1673,8 @@ async fn h4_stored_external_endpoint_enforces_network_connect_on_followup_calls(
 }
 
 #[tokio::test]
-async fn h5_sqlite_zeroblob_limit_recursive_cte_timeout_preplanted_trigger_and_file_size_cap() {
-    use oms_tool_re_disasm::{
-        DisasmError, MAX_INPUT_BINARY_BYTES, SqlAnalysisDb, analyze_binary_bytes,
-        classify_and_validate_sql,
-    };
+async fn sqlite_zeroblob_limit_recursive_cte_timeout_preplanted_trigger_and_file_size_cap() {
+    use oms_tool_re_disasm::{MAX_INPUT_BINARY_BYTES, classify_and_validate_sql};
 
     let analysis = analyze_binary_bytes(&build_synthetic_elf64_x86_64()).expect("analyze ELF");
     let mut db = SqlAnalysisDb::from_analysis("sample.elf", &analysis, None).expect("open db");
