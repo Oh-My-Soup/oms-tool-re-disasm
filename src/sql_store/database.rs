@@ -13,6 +13,7 @@ use std::{
 use oms_sdk::CancelSignal;
 use rusqlite::{
     Connection, ErrorCode, OpenFlags,
+    backup::Backup,
     config::DbConfig,
     hooks::{AuthContext, Authorization},
     limits::Limit,
@@ -92,10 +93,7 @@ impl SqlAnalysisDb {
         output_db_path: Option<PathBuf>,
     ) -> Result<Self, DisasmError> {
         let conn = match &output_db_path {
-            Some(path) => {
-                check_replaceable(path)?;
-                Connection::open(path)?
-            }
+            Some(path) => open_replaceable(path)?,
             None => Connection::open_in_memory()?,
         };
         harden_sqlite_connection(&conn)?;
@@ -113,15 +111,22 @@ impl SqlAnalysisDb {
         existing_path: &Path,
         output_db_path: Option<PathBuf>,
     ) -> Result<Self, DisasmError> {
-        check_is_analysis_db(existing_path)?;
         let target_path = output_db_path.unwrap_or_else(|| existing_path.to_path_buf());
-        if target_path != existing_path {
-            check_replaceable(&target_path)?;
-            std::fs::copy(existing_path, &target_path).map_err(|error| {
-                DisasmError::Sqlite(format!("failed copying existing SQLite DB: {error}"))
-            })?;
-        }
-        let conn = Connection::open(&target_path)?;
+        let conn = if target_path == existing_path {
+            let conn = Connection::open(existing_path)?;
+            check_is_analysis_connection(existing_path, &conn)?;
+            conn
+        } else {
+            let source =
+                Connection::open_with_flags(existing_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            check_is_analysis_connection(existing_path, &source)?;
+            let mut target = open_replaceable(&target_path)?;
+            {
+                let backup = Backup::new(&source, &mut target)?;
+                backup.run_to_completion(64, Duration::from_millis(1), None)?;
+            }
+            target
+        };
         harden_sqlite_connection(&conn)?;
         init_schema(&conn)?;
         Ok(Self {
@@ -349,30 +354,10 @@ const ANALYSIS_TABLES: &str =
     "'binary_info', 'sections', 'symbols', 'functions', 'instructions', 'strings', 'xrefs'";
 const ANALYSIS_TABLE_COUNT: i64 = 7;
 
-/// Refuse a file that is no analysis database, before anything in it is changed. Projects often
-/// contain other SQLite databases.
-fn check_is_analysis_db(path: &Path) -> Result<(), DisasmError> {
-    let count_tables = |flags| -> Result<i64, rusqlite::Error> {
-        Connection::open_with_flags(path, flags)?.query_row(
-            &format!(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ({ANALYSIS_TABLES})"
-            ),
-            [],
-            |row| row.get(0),
-        )
-    };
-    let count = count_tables(OpenFlags::SQLITE_OPEN_READ_ONLY).or_else(|error| {
-        let was_interrupted = error.sqlite_error().is_some_and(|error| {
-            error.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
-        });
-        // A program ended in the middle of a change. Nobody can read the file before SQLite has
-        // undone that change, and for this it has to write.
-        if was_interrupted {
-            count_tables(OpenFlags::SQLITE_OPEN_READ_WRITE)
-        } else {
-            Err(error)
-        }
-    });
+/// Check the already-open database instead of checking its path before another open. On Unix a
+/// workspace process can replace a path between those operations.
+fn check_is_analysis_connection(path: &Path, conn: &Connection) -> Result<(), DisasmError> {
+    let count = count_analysis_tables(conn);
     let reason = match count {
         Ok(ANALYSIS_TABLE_COUNT) => return Ok(()),
         Ok(_) => "its tables are missing".to_owned(),
@@ -384,14 +369,37 @@ fn check_is_analysis_db(path: &Path) -> Result<(), DisasmError> {
     )))
 }
 
-/// Refuse to write a new analysis over a file that is something else.
-fn check_replaceable(path: &Path) -> Result<(), DisasmError> {
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.len() > 0 => check_is_analysis_db(path),
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(DisasmError::Sqlite(format!(
-            "failed checking output_db `{}`: {error}",
+fn count_analysis_tables(conn: &Connection) -> Result<i64, rusqlite::Error> {
+    conn.query_row(
+        &format!(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ({ANALYSIS_TABLES})"
+        ),
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// Open the exact database handle that will be written, then validate it before the first write.
+fn open_replaceable(path: &Path) -> Result<Connection, DisasmError> {
+    open_replaceable_after_open(path, || {})
+}
+
+fn open_replaceable_after_open(
+    path: &Path,
+    after_open: impl FnOnce(),
+) -> Result<Connection, DisasmError> {
+    let conn = Connection::open(path)?;
+    after_open();
+    let table_count = count_analysis_tables(&conn);
+    let page_count = conn.query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0));
+    match (table_count, page_count) {
+        (Ok(ANALYSIS_TABLE_COUNT), _) | (Ok(0), Ok(0)) => Ok(conn),
+        (Err(error), _) | (_, Err(error)) => Err(DisasmError::InvalidArgument(format!(
+            "`{}` is not an analysis database of this tool: {error}",
+            path.display()
+        ))),
+        (Ok(_), Ok(_)) => Err(DisasmError::InvalidArgument(format!(
+            "`{}` is not an analysis database of this tool: its tables are missing",
             path.display()
         ))),
     }
@@ -483,4 +491,45 @@ fn run_readonly_select_raw(
         truncated: Some(truncated),
         rows_affected: None,
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_output_path_after_open_cannot_redirect_database_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("analysis.sqlite");
+        let opened = dir.path().join("opened.sqlite");
+
+        let conn = open_replaceable_after_open(&output, || {
+            std::fs::rename(&output, &opened).unwrap();
+            let replacement = Connection::open(&output).unwrap();
+            replacement
+                .execute_batch(
+                    "CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES ('kept');",
+                )
+                .unwrap();
+        })
+        .unwrap();
+        conn.execute_batch("CREATE TABLE analysis_only(value TEXT);")
+            .unwrap();
+        drop(conn);
+
+        let replacement = Connection::open(&output).unwrap();
+        let sentinel: String = replacement
+            .query_row("SELECT value FROM sentinel", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sentinel, "kept");
+        assert!(
+            replacement
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE name = 'analysis_only'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .is_ok_and(|count| count == 0)
+        );
+    }
 }
