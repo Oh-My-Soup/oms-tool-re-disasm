@@ -4,7 +4,10 @@ use crate::{
     native_analyzer::{
         analysis::finalize_analysis,
         byte_reader::{read_cstr, read_u8, read_u16, read_u32, read_u64, slice_section_bytes},
-        image::{AnalyzedSection, AnalyzedSymbol, BinaryAnalysis, BinaryFormat, Endian},
+        image::{
+            AnalyzedSection, AnalyzedSymbol, BinaryAnalysis, BinaryFormat, Endian, MAX_SECTIONS,
+            MAX_TABLE_SYMBOLS, SymbolBudget,
+        },
     },
     types::DisasmError,
 };
@@ -114,7 +117,7 @@ pub(super) fn parse_elf64(data: &[u8]) -> Result<BinaryAnalysis, DisasmError> {
     let mut load_segments: Vec<AnalyzedSection> = Vec::new();
     if e_phoff > 0 && e_phnum > 0 && e_phentsize >= 56 {
         let ph_base = usize::try_from(e_phoff)
-            .map_err(|_| DisasmError::BinaryParse("e_phoff overflows usize".into()))?;
+            .map_err(|error| DisasmError::BinaryParse(format!("e_phoff is too large: {error}")))?;
         for i in 0..e_phnum.min(1024) {
             let Some(off) = i
                 .checked_mul(e_phentsize)
@@ -157,9 +160,9 @@ pub(super) fn parse_elf64(data: &[u8]) -> Result<BinaryAnalysis, DisasmError> {
     let mut raw_sections: Vec<RawElfSection> = Vec::new();
     if section_table_offset > 0 && section_count > 0 && section_entry_size >= 64 {
         let sh_base = usize::try_from(section_table_offset)
-            .map_err(|_| DisasmError::BinaryParse("e_shoff overflows usize".into()))?;
-        let mut sh_name_offsets = Vec::with_capacity(section_count.min(4096));
-        for i in 0..section_count.min(4096) {
+            .map_err(|error| DisasmError::BinaryParse(format!("e_shoff is too large: {error}")))?;
+        let mut sh_name_offsets = Vec::with_capacity(section_count.min(MAX_SECTIONS));
+        for i in 0..section_count.min(MAX_SECTIONS) {
             let Some(off) = i
                 .checked_mul(section_entry_size)
                 .and_then(|relative| sh_base.checked_add(relative))
@@ -234,6 +237,7 @@ pub(super) fn parse_elf64(data: &[u8]) -> Result<BinaryAnalysis, DisasmError> {
 
     // Parse symbol tables (.symtab = 2, .dynsym = 11).
     let mut symbols: Vec<AnalyzedSymbol> = Vec::new();
+    let mut budget = SymbolBudget::new();
     for sec in &raw_sections {
         if sec.sh_type != 2 && sec.sh_type != 11 {
             continue;
@@ -252,7 +256,10 @@ pub(super) fn parse_elf64(data: &[u8]) -> Result<BinaryAnalysis, DisasmError> {
             .unwrap_or(&[]);
 
         let count = sym_bytes.len() / entsize;
-        for i in 1..count.min(50_000) {
+        for i in 1..count.min(MAX_TABLE_SYMBOLS) {
+            if !budget.take_entry() {
+                break;
+            }
             let off = i * entsize;
             let Ok(st_name) = read_u32(sym_bytes, off, endian) else {
                 break;
@@ -273,6 +280,7 @@ pub(super) fn parse_elf64(data: &[u8]) -> Result<BinaryAnalysis, DisasmError> {
             if name.is_empty() {
                 continue;
             }
+            budget.count_name(&name);
             let bind = st_info >> 4;
             let sym_type = st_info & 0x0f;
             let target_sec_name = raw_sections

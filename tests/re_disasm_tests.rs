@@ -1864,3 +1864,52 @@ async fn only_a_request_that_was_sent_leaves_the_outcome_unknown() {
     let refused = send(Duration::from_secs(5)).await;
     assert!(matches!(&refused, SdkError::Internal(_)), "{refused:?}");
 }
+
+/// Mach-O with `commands` symbol commands that all name the same table of `symbols` entries. Every
+/// entry points to the same name, which is `name_len` bytes long.
+fn build_macho64_with_repeated_symbols(commands: u32, symbols: u32, name_len: u32) -> Vec<u8> {
+    let table_offset = 32 + commands * 24;
+    let names_offset = table_offset + symbols * 16;
+    let mut mo = Vec::new();
+    for word in [
+        0xFEED_FACF,
+        0x0100_0007,
+        0,
+        2,
+        commands,
+        commands * 24,
+        0,
+        0,
+    ] {
+        mo.extend_from_slice(&u32::to_le_bytes(word));
+    }
+    for _ in 0..commands {
+        for word in [2, 24, table_offset, symbols, names_offset, name_len + 2] {
+            mo.extend_from_slice(&u32::to_le_bytes(word));
+        }
+    }
+    for _ in 0..symbols {
+        mo.extend_from_slice(&1u32.to_le_bytes());
+        mo.extend_from_slice(&[0; 12]);
+    }
+    mo.push(0);
+    mo.resize(mo.len() + name_len as usize, b'A');
+    mo.push(0);
+    mo
+}
+
+#[test]
+fn a_symbol_table_that_is_listed_many_times_is_not_read_every_time() {
+    let analysis = analyze_binary_bytes(&build_macho64_with_repeated_symbols(4, 50_000, 3))
+        .expect("the file is valid");
+    assert_eq!(analysis.symbols.len(), 100_000);
+}
+
+#[test]
+fn symbols_that_share_one_long_name_do_not_multiply_it() {
+    let analysis = analyze_binary_bytes(&build_macho64_with_repeated_symbols(1, 20_000, 8192))
+        .expect("the file is valid");
+    let sizes = analysis.symbols.iter().map(|symbol| symbol.name.len());
+    assert_eq!(sizes.clone().max(), Some(1024));
+    assert!(sizes.sum::<usize>() <= 16 * 1024 * 1024 + 1024);
+}

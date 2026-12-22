@@ -125,8 +125,10 @@ pub(super) fn finalize_analysis(
 
     // 2. Extract printable ASCII/UTF-8 strings from allocated non-executable data sections.
     let mut strings = Vec::new();
+    // Sections do not overlap in a real file, but the headers can list the same bytes many times.
+    let mut unread_bytes = data.len();
     for sec in &sections {
-        if strings.len() >= MAX_EXTRACTED_STRINGS {
+        if strings.len() >= MAX_EXTRACTED_STRINGS || unread_bytes == 0 {
             break;
         }
         if !sec.allocatable || sec.executable || sec.nobits {
@@ -139,6 +141,8 @@ pub(super) fn finalize_analysis(
             continue;
         }
         if let Some(bytes) = slice_section_bytes(data, sec.offset, sec.size) {
+            let bytes = bytes.get(..unread_bytes).unwrap_or(bytes);
+            unread_bytes = unread_bytes.saturating_sub(bytes.len());
             extract_strings_from_slice(
                 bytes,
                 sec.addr,

@@ -68,15 +68,21 @@ pub(super) fn read_u64(data: &[u8], offset: usize, endian: Endian) -> Result<u64
     })
 }
 
+/// Longest name that is kept. Every symbol can point to the same long text, so the file size does
+/// not limit how much memory all names need.
+const MAX_NAME_BYTES: usize = 1024;
+
+/// Read a name that ends with a NUL byte. A longer name than [`MAX_NAME_BYTES`] is cut.
 pub(super) fn read_cstr(table: &[u8], offset: usize) -> String {
-    let Some(tail) = table.get(offset..) else {
-        return String::new();
-    };
-    let nul_pos = tail
-        .iter()
-        .position(|&byte| byte == 0)
-        .unwrap_or_else(|| tail.len().min(512));
-    String::from_utf8_lossy(tail.get(..nul_pos).unwrap_or(tail)).into_owned()
+    let tail = table.get(offset..).unwrap_or_default();
+    let window = tail.get(..MAX_NAME_BYTES).unwrap_or(tail);
+    match window.split(|&byte| byte == 0).next() {
+        Some(name) if name.len() < window.len() => String::from_utf8_lossy(name).into_owned(),
+        // The cut can be inside a character.
+        _ => String::from_utf8_lossy(window)
+            .trim_end_matches(char::REPLACEMENT_CHARACTER)
+            .to_owned(),
+    }
 }
 
 pub(super) fn read_fixed_ascii(bytes: &[u8]) -> String {

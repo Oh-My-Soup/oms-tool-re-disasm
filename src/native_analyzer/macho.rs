@@ -4,7 +4,10 @@ use crate::{
     native_analyzer::{
         analysis::finalize_analysis,
         byte_reader::{read_cstr, read_name16, read_u8, read_u32, read_u64, slice_section_bytes},
-        image::{AnalyzedSection, AnalyzedSymbol, BinaryAnalysis, BinaryFormat, Endian},
+        image::{
+            AnalyzedSection, AnalyzedSymbol, BinaryAnalysis, BinaryFormat, Endian, MAX_SECTIONS,
+            MAX_TABLE_SYMBOLS, SymbolBudget,
+        },
     },
     types::DisasmError,
 };
@@ -36,6 +39,7 @@ pub(super) fn parse_macho64(data: &[u8], endian: Endian) -> Result<BinaryAnalysi
 
     let mut sections: Vec<AnalyzedSection> = Vec::new();
     let mut symbols: Vec<AnalyzedSymbol> = Vec::new();
+    let mut budget = SymbolBudget::new();
     let mut text_seg_vmaddr: u64 = 0;
     let mut text_seg_fileoff: u64 = 0;
     let mut entry_off: Option<u64> = None;
@@ -70,7 +74,9 @@ pub(super) fn parse_macho64(data: &[u8], endian: Endian) -> Result<BinaryAnalysi
 
                     let mut sec_off = lc_off + 72;
                     for _ in 0..nsects.min(512) {
-                        if sec_off.saturating_add(80) > lc_off + cmdsize {
+                        if sec_off.saturating_add(80) > lc_off + cmdsize
+                            || sections.len() >= MAX_SECTIONS
+                        {
                             break;
                         }
                         let sectname = read_name16(data, sec_off)?;
@@ -109,9 +115,9 @@ pub(super) fn parse_macho64(data: &[u8], endian: Endian) -> Result<BinaryAnalysi
                         slice_section_bytes(data, symoff, sym_bytes_len),
                         slice_section_bytes(data, stroff, strsize),
                     ) {
-                        for i in 0..nsyms.min(50_000) {
+                        for i in 0..nsyms.min(MAX_TABLE_SYMBOLS) {
                             let off = i * 16;
-                            if off + 16 > sym_bytes.len() {
+                            if off + 16 > sym_bytes.len() || !budget.take_entry() {
                                 break;
                             }
                             let n_strx = read_u32(sym_bytes, off, endian)? as usize;
@@ -126,6 +132,7 @@ pub(super) fn parse_macho64(data: &[u8], endian: Endian) -> Result<BinaryAnalysi
                             if name.is_empty() {
                                 continue;
                             }
+                            budget.count_name(&name);
                             let sec_name = n_sect
                                 .checked_sub(1)
                                 .and_then(|index| sections.get(index))

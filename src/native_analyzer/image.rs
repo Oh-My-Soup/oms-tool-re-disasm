@@ -2,6 +2,39 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Most sections that are read from one file.
+pub(super) const MAX_SECTIONS: usize = 4096;
+
+/// Most entries that are read from one symbol table.
+pub(super) const MAX_TABLE_SYMBOLS: usize = 50_000;
+
+/// How many more symbols are read from a file. A file has one or two tables, but its headers can
+/// list the same table thousands of times.
+pub(super) struct SymbolBudget {
+    entries: usize,
+    name_bytes: usize,
+}
+
+impl SymbolBudget {
+    pub(super) const fn new() -> Self {
+        Self {
+            entries: 2 * MAX_TABLE_SYMBOLS,
+            name_bytes: 16 * 1024 * 1024,
+        }
+    }
+
+    /// Whether one more entry may be read. Counts it.
+    pub(super) fn take_entry(&mut self) -> bool {
+        let is_left = self.entries > 0 && self.name_bytes > 0;
+        self.entries = self.entries.saturating_sub(1);
+        is_left
+    }
+
+    pub(super) fn count_name(&mut self, name: &str) {
+        self.name_bytes = self.name_bytes.saturating_sub(name.len());
+    }
+}
+
 /// Detected binary container format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BinaryFormat {
