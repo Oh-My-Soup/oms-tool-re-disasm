@@ -23,6 +23,9 @@ pub(super) struct ExternalTargetOwnership {
     pub(super) owner_session_id: Option<String>,
 }
 
+/// Most native targets that are open at the same time. Each keeps its analysis in memory.
+pub(super) const MAX_NATIVE_TARGETS: usize = 32;
+
 #[derive(Default)]
 pub(super) struct DisasmTargetRegistry {
     /// Each target has a lock of its own, so that a long query on one does not block the others.

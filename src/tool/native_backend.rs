@@ -2,10 +2,12 @@
 
 use std::{
     collections::BTreeMap,
+    path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering},
 };
 
 use oms_contracts::{ContentBlock, ToolOutput};
+use oms_platform_fs_safe::{ConfinedRoot, slash_text};
 use oms_sdk::SdkError;
 
 use crate::{
@@ -17,7 +19,8 @@ use crate::{
         native_script::evaluate_native_script,
         render::{format_execution, format_query, format_targets},
         session_ownership::{
-            NativeTargetEntry, apply_session_reset, enforce_session_ownership_for_access,
+            MAX_NATIVE_TARGETS, NativeTargetEntry, apply_session_reset,
+            enforce_session_ownership_for_access,
         },
         workspace_path::{
             canonical_workspace_root, resolve_workspace_input_path,
@@ -49,33 +52,8 @@ impl DisasmTool {
             None => None,
         };
 
-        let meta = std::fs::metadata(&resolved_input).map_err(|error| {
-            DisasmError::BinaryParse(format!(
-                "failed reading metadata for `{}`: {error}",
-                resolved_input.display()
-            ))
-        })?;
-        if !meta.is_file() {
-            return Err(DisasmError::InvalidArgument(format!(
-                "input path `{}` must be a regular file",
-                resolved_input.display()
-            )));
-        }
-        if meta.len() > MAX_INPUT_BINARY_BYTES {
-            return Err(DisasmError::InvalidArgument(format!(
-                "input file `{}` is {} bytes, exceeding maximum allowed size of {} bytes",
-                resolved_input.display(),
-                meta.len(),
-                MAX_INPUT_BINARY_BYTES
-            )));
-        }
-
-        let bytes = std::fs::read(&resolved_input).map_err(|error| {
-            DisasmError::BinaryParse(format!(
-                "failed reading binary `{}`: {error}",
-                resolved_input.display()
-            ))
-        })?;
+        self.check_free_target()?;
+        let bytes = read_input(&self.config.workspace_dir, &resolved_input)?;
 
         let seq = self.next_target_seq.fetch_add(1, Ordering::Relaxed);
         let target_id = format!("native-{seq}");
@@ -201,6 +179,15 @@ impl DisasmTool {
         Ok(target_info)
     }
 
+    fn check_free_target(&self) -> Result<(), DisasmError> {
+        if self.lock_registry().native_targets.len() >= MAX_NATIVE_TARGETS {
+            return Err(DisasmError::InvalidArgument(format!(
+                "{MAX_NATIVE_TARGETS} targets are open, which is the limit; close one first"
+            )));
+        }
+        Ok(())
+    }
+
     fn native_target(&self, target_id: &str) -> Result<Arc<Mutex<NativeTargetEntry>>, DisasmError> {
         self.lock_registry()
             .native_targets
@@ -223,6 +210,34 @@ fn lock_entry(
             "an earlier call on this target failed unexpectedly ({error}); close it and open it again"
         ))
     })
+}
+
+/// Read the input, but no more than the limit, whatever its metadata says.
+fn read_input(workspace_dir: &Path, resolved_input: &Path) -> Result<Vec<u8>, DisasmError> {
+    let failed = |reason: String| {
+        DisasmError::BinaryParse(format!(
+            "failed reading binary `{}`: {reason}",
+            resolved_input.display()
+        ))
+    };
+    let root = canonical_workspace_root(workspace_dir)?;
+    let relative = resolved_input
+        .strip_prefix(&root)
+        .ok()
+        .and_then(slash_text)
+        .ok_or_else(|| failed("its path is not valid UTF-8".to_owned()))?;
+    let max_bytes = usize::try_from(MAX_INPUT_BINARY_BYTES).unwrap_or(usize::MAX);
+    let read = ConfinedRoot::open(&root)
+        .and_then(|root| root.read_file_bounded(&relative, max_bytes))
+        .map_err(|error| failed(error.to_string()))?;
+    if read.truncated {
+        return Err(DisasmError::InvalidArgument(format!(
+            "input file `{}` is {} bytes, exceeding maximum allowed size of {MAX_INPUT_BINARY_BYTES} bytes",
+            resolved_input.display(),
+            read.total_size_bytes,
+        )));
+    }
+    Ok(read.bytes)
 }
 
 impl DisasmTool {

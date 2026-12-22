@@ -2024,3 +2024,30 @@ async fn a_cancelled_query_ends_and_the_target_stays_usable() {
     .await
     .expect("the next query");
 }
+
+#[tokio::test]
+async fn the_number_of_open_targets_is_limited() {
+    let (_tmp, tool) = tool_with_sample();
+    let open = || {
+        run(
+            &tool,
+            serde_json::json!({ "action": "open", "file": "sample.elf" }),
+        )
+    };
+    let first = open().await.expect("open");
+    for _ in 1..32 {
+        open().await.expect("open");
+    }
+    let refused = open().await;
+    assert!(
+        matches!(&refused, Err(SdkError::InvalidArgument(message)) if message.contains("close one")),
+        "got {refused:?}"
+    );
+    run(
+        &tool,
+        serde_json::json!({ "action": "close", "target": first["target"] }),
+    )
+    .await
+    .expect("close");
+    open().await.expect("a place is free again");
+}
