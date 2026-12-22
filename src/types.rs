@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use oms_contracts::{ApprovalSeverity, SchedulingClass};
 use oms_sdk::SdkError;
+use oms_wire::WireError;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -337,6 +338,15 @@ pub enum DisasmError {
 
     #[error("external bridge error: {0}")]
     Bridge(String),
+
+    /// The bridge did not answer in time. It may have carried out the request.
+    #[error("external bridge timed out: {0}")]
+    BridgeTimeout(String),
+
+    /// The connection ended, or the answer was unusable, after the request was sent. The bridge
+    /// may have carried it out.
+    #[error("external bridge connection lost: {0}")]
+    BridgeConnectionLost(String),
 }
 
 impl From<rusqlite::Error> for DisasmError {
@@ -360,6 +370,10 @@ impl From<DisasmError> for SdkError {
                 SdkError::CapabilityDenied(conflict.to_string())
             }
             DisasmError::Sqlite(msg) | DisasmError::Bridge(msg) => SdkError::Internal(msg),
+            DisasmError::BridgeTimeout(msg) => SdkError::TimedOut(msg),
+            DisasmError::BridgeConnectionLost(msg) => {
+                SdkError::ConnectionLost(WireError::ConnectionClosed(msg))
+            }
         }
     }
 }

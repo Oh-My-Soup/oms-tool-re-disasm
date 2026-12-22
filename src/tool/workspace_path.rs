@@ -2,6 +2,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use oms_contracts::RelativeResourcePath;
+
 use crate::types::DisasmError;
 
 pub(super) fn canonical_workspace_root(workspace_dir: &Path) -> Result<PathBuf, DisasmError> {
@@ -34,6 +36,57 @@ fn validate_path_chars(raw: &str) -> Result<(), DisasmError> {
         ));
     }
     Ok(())
+}
+
+/// The workspace directory in the spellings that an absolute path can use.
+#[derive(Debug, Clone)]
+pub(super) struct WorkspaceNames {
+    configured: PathBuf,
+    canonical: Option<PathBuf>,
+}
+
+impl WorkspaceNames {
+    pub(super) fn new(workspace_dir: &Path) -> Self {
+        Self {
+            configured: workspace_dir.to_path_buf(),
+            canonical: std::fs::canonicalize(workspace_dir).ok(),
+        }
+    }
+
+    /// `raw` relative to the workspace, from its text alone.
+    pub(super) fn relative(&self, raw: &str) -> Result<RelativeResourcePath, DisasmError> {
+        validate_path_chars(raw)?;
+        let outside = || {
+            DisasmError::WorkspaceViolation(format!(
+                "path `{raw}` is outside authorized workspace `{}`",
+                self.configured.display()
+            ))
+        };
+        let mut path = PathBuf::new();
+        for component in Path::new(raw).components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !path.pop() {
+                        return Err(outside());
+                    }
+                }
+                Component::RootDir | Component::Normal(_) | Component::Prefix(_) => {
+                    path.push(component);
+                }
+            }
+        }
+        let relative = if path.is_absolute() {
+            std::iter::once(&self.configured)
+                .chain(&self.canonical)
+                .find_map(|root| path.strip_prefix(root).ok())
+                .ok_or_else(outside)?
+        } else {
+            &path
+        };
+        RelativeResourcePath::parse(relative.to_str().ok_or_else(outside)?)
+            .map_err(|error| DisasmError::WorkspaceViolation(error.to_string()))
+    }
 }
 
 /// Resolve an existing input binary or database file strictly inside `workspace_dir`.

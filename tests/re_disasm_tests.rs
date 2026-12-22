@@ -59,6 +59,7 @@ fn make_ctx(call_id: u64) -> ToolExecutionContext {
         host_caps: Arc::new(DenyAllHostCapProxy::new("unused in re-disasm test")),
         progress: ProgressReporter::noop(LogicalCallId::new(call_id)),
         cancel: CancelSignal::never(),
+        earlier_settled: oms_sdk::EarlierSettled::default(),
     }
 }
 
@@ -1532,7 +1533,7 @@ async fn h3_tcp_bridge_bounds_unterminated_stream_before_oom() {
         .await
         .expect_err("unterminated oversize bridge stream MUST fail bounded");
     assert!(
-        matches!(&err, DisasmError::Bridge(msg) if msg.contains("byte cap")),
+        matches!(&err, DisasmError::BridgeConnectionLost(msg) if msg.contains("byte cap")),
         "expected bounded frame cap error, got {err:?}"
     );
 
@@ -1739,4 +1740,87 @@ async fn h5_sqlite_zeroblob_limit_recursive_cte_timeout_preplanted_trigger_and_f
         matches!(size_err, SdkError::InvalidArgument(_)),
         "expected InvalidArgument for oversized binary, got {size_err:?}"
     );
+}
+
+#[test]
+fn a_call_reports_its_paths_in_its_capabilities() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tool = DisasmTool::new(DisasmToolConfig::new(tmp.path()));
+    let subpaths = |arguments: serde_json::Value| {
+        tool.invocation_capabilities(&arguments).map(|specs| {
+            specs
+                .iter()
+                .filter_map(|spec| match spec {
+                    CapabilitySpec::FsRead { subpath, .. }
+                    | CapabilitySpec::FsWrite { subpath, .. } => {
+                        subpath.as_ref().map(|path| path.as_str().to_owned())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+
+    let absolute = tmp.path().join("bin/a.out");
+    let named = subpaths(serde_json::json!({
+        "action": "open", "file": absolute, "output_db": "out/../secrets/x.sqlite"
+    }));
+    assert_eq!(named.unwrap(), ["bin/a.out", "secrets/x.sqlite"]);
+    let list = subpaths(serde_json::json!({ "action": "list" }));
+    assert_eq!(list.unwrap(), [] as [String; 0]);
+    for outside in ["/etc/passwd", "../other/a.out"] {
+        let refused = subpaths(serde_json::json!({ "action": "open", "file": outside }));
+        assert!(refused.is_err(), "{outside}");
+    }
+}
+
+#[tokio::test]
+async fn only_a_request_that_was_sent_leaves_the_outcome_unknown() {
+    use oms_tool_re_disasm::{
+        BridgeRpcRequest, DisasmBackendKind, ExternalBridgeTransport, TcpNdjsonBridgeTransport,
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let endpoint = format!("tcp://{}", listener.local_addr().expect("address"));
+    let server = tokio::spawn(async move {
+        // Read the first request and hang up. Read the second and keep the connection open.
+        let mut open = Vec::new();
+        for keeps_open in [false, true] {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut reader = BufReader::new(stream);
+            reader
+                .read_line(&mut String::new())
+                .await
+                .expect("a request");
+            if keeps_open {
+                open.push(reader);
+            }
+        }
+        drop(listener);
+        open
+    });
+    let send = |timeout: Duration| {
+        let request =
+            BridgeRpcRequest::new(1, DisasmBackendKind::Ghidra, "list", serde_json::json!({}));
+        let endpoint = endpoint.clone();
+        async move {
+            let error = TcpNdjsonBridgeTransport
+                .send_rpc(Some(&endpoint), request, timeout)
+                .await
+                .expect_err("no answer");
+            SdkError::from(error)
+        }
+    };
+
+    let lost = send(Duration::from_secs(5)).await;
+    assert!(matches!(&lost, SdkError::ConnectionLost(_)), "{lost:?}");
+    let late = send(Duration::from_millis(300)).await;
+    assert!(matches!(&late, SdkError::TimedOut(_)), "{late:?}");
+    drop(server.await.expect("server"));
+    let refused = send(Duration::from_secs(5)).await;
+    assert!(matches!(&refused, SdkError::Internal(_)), "{refused:?}");
 }

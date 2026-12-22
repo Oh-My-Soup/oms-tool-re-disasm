@@ -107,24 +107,36 @@ impl ExternalBridgeTransport for TcpNdjsonBridgeTransport {
             DisasmError::Bridge(format!("failed serializing bridge request: {error}"))
         })?;
 
-        tokio::time::timeout(timeout, async move {
-            let stream = TcpStream::connect(&host_port).await.map_err(|error| {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let stream = tokio::time::timeout_at(deadline, TcpStream::connect(&host_port))
+            .await
+            .map_err(|_| {
+                DisasmError::Bridge(format!(
+                    "no connection to headless bridge at `{host_port}` within {}s",
+                    timeout.as_secs()
+                ))
+            })?
+            .map_err(|error| {
                 DisasmError::Bridge(format!(
                     "failed connecting to headless bridge at `{host_port}`: {error}"
                 ))
             })?;
+
+        // From here on the bridge may have carried out the request, whatever goes wrong.
+        tokio::time::timeout_at(deadline, async move {
             let (read_half, mut write_half) = stream.into_split();
             write_half
                 .write_all(payload.as_bytes())
                 .await
-                .map_err(|error| DisasmError::Bridge(format!("bridge write error: {error}")))?;
-            write_half.write_all(b"\n").await.map_err(|error| {
-                DisasmError::Bridge(format!("bridge newline flush error: {error}"))
-            })?;
+                .map_err(|error| lost_connection(format!("bridge write error: {error}")))?;
+            write_half
+                .write_all(b"\n")
+                .await
+                .map_err(|error| lost_connection(format!("bridge newline flush error: {error}")))?;
             write_half
                 .flush()
                 .await
-                .map_err(|error| DisasmError::Bridge(format!("bridge flush error: {error}")))?;
+                .map_err(|error| lost_connection(format!("bridge flush error: {error}")))?;
 
             let limited = read_half.take((MAX_BRIDGE_FRAME_BYTES + 1) as u64);
             let mut reader = BufReader::new(limited);
@@ -132,30 +144,34 @@ impl ExternalBridgeTransport for TcpNdjsonBridgeTransport {
             let n = reader
                 .read_until(b'\n', &mut buf)
                 .await
-                .map_err(|error| DisasmError::Bridge(format!("bridge read error: {error}")))?;
+                .map_err(|error| lost_connection(format!("bridge read error: {error}")))?;
             if n == 0 {
-                return Err(DisasmError::Bridge(
+                return Err(lost_connection(
                     "headless bridge closed connection before replying".to_owned(),
                 ));
             }
             if buf.len() > MAX_BRIDGE_FRAME_BYTES {
-                return Err(DisasmError::Bridge(format!(
+                return Err(lost_connection(format!(
                     "headless bridge response exceeded {MAX_BRIDGE_FRAME_BYTES} byte cap"
                 )));
             }
             let resp: BridgeRpcResponse = serde_json::from_slice(&buf).map_err(|error| {
-                DisasmError::Bridge(format!("malformed JSON-RPC response from bridge: {error}"))
+                lost_connection(format!("malformed JSON-RPC response from bridge: {error}"))
             })?;
             Ok(resp)
         })
         .await
         .map_err(|_| {
-            DisasmError::Bridge(format!(
+            DisasmError::BridgeTimeout(format!(
                 "external bridge request timed out after {}s",
                 timeout.as_secs()
             ))
         })?
     }
+}
+
+const fn lost_connection(reason: String) -> DisasmError {
+    DisasmError::BridgeConnectionLost(reason)
 }
 
 /// Deterministic in-memory mock transport for unit testing external `ida` / `ghidra` / `binaryninja`
@@ -415,7 +431,7 @@ impl ExternalDisasmBridge {
         let req = BridgeRpcRequest::new(id, backend, method, params);
         let resp = self.transport.send_rpc(endpoint, req, timeout).await?;
         if resp.id != id {
-            return Err(DisasmError::Bridge(format!(
+            return Err(lost_connection(format!(
                 "JSON-RPC response ID mismatch: expected {id}, got {}",
                 resp.id
             )));

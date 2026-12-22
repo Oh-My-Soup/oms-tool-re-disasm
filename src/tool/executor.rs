@@ -11,6 +11,7 @@ use oms_contracts::{
     SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
+use serde::Deserialize as _;
 
 use crate::{
     external_bridge::{ExternalDisasmBridge, verify_external_bridge_capabilities},
@@ -21,6 +22,7 @@ use crate::{
         },
         render::format_backends,
         session_ownership::DisasmTargetRegistry,
+        workspace_path::WorkspaceNames,
     },
     types::{
         DEFAULT_MAX_QUERY_ROWS, DISASM_SCRIPT_EXEC_HANDLE, DISASM_TOOL_ID, DisasmAction,
@@ -122,6 +124,7 @@ pub struct DisasmTool {
     pub(super) config: DisasmToolConfig,
     pub(super) next_target_seq: Arc<AtomicU64>,
     registry: Arc<Mutex<DisasmTargetRegistry>>,
+    workspace: WorkspaceNames,
 }
 
 impl std::fmt::Debug for DisasmTool {
@@ -136,6 +139,7 @@ impl DisasmTool {
     /// Construct a new [`DisasmTool`] with the supplied [`DisasmToolConfig`].
     pub fn new(config: DisasmToolConfig) -> Self {
         Self {
+            workspace: WorkspaceNames::new(&config.workspace_dir),
             config,
             next_target_seq: Arc::new(AtomicU64::new(1)),
             registry: Arc::new(Mutex::new(DisasmTargetRegistry::default())),
@@ -267,6 +271,33 @@ impl Tool for DisasmTool {
                 },
             ],
         }
+    }
+
+    /// Reports `file` and `output_db`, so that the host can apply rules for paths.
+    fn invocation_capabilities(
+        &self,
+        arguments: &serde_json::Value,
+    ) -> Result<Vec<CapabilitySpec>, SdkError> {
+        let input = DisasmInput::deserialize(arguments).map_err(|error| {
+            SdkError::InvalidArgument(format!("invalid disasm tool arguments: {error}"))
+        })?;
+        let relative = |raw: &Option<String>| {
+            raw.as_deref()
+                .map(|raw| self.workspace.relative(raw))
+                .transpose()
+        };
+        let file = relative(&input.file)?;
+        let output_db = relative(&input.output_db)?;
+
+        let mut capabilities = self.descriptor().required_capabilities;
+        for capability in &mut capabilities {
+            match capability {
+                CapabilitySpec::FsRead { subpath, .. } => subpath.clone_from(&file),
+                CapabilitySpec::FsWrite { subpath, .. } => subpath.clone_from(&output_db),
+                _ => {}
+            }
+        }
+        Ok(capabilities)
     }
 
     async fn execute(
