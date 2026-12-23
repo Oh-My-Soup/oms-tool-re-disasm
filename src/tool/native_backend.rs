@@ -239,6 +239,11 @@ fn lock_entry(
 }
 
 /// Read the input, but no more than the limit, whatever its metadata says.
+///
+/// The input can be a database that another call works on. On Linux and macOS a process loses all
+/// its locks on a file when it closes any handle of it, so this read ends the locks of that call.
+/// Another program can then write at the same time. A lock around the read would not help without
+/// holding it for every query too, and an open would then wait for the longest of them.
 fn read_input(workspace_dir: &Path, resolved_input: &Path) -> Result<Vec<u8>, DisasmError> {
     let failed = |reason: String| {
         DisasmError::BinaryParse(format!(

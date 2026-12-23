@@ -1973,8 +1973,12 @@ fn an_analysis_can_be_opened_after_an_interrupted_change() {
     let analysis = analyze_binary_bytes(&build_synthetic_elf64_x86_64()).expect("analyze");
     let original = tmp.path().join("original.sqlite");
     SqlAnalysisDb::from_analysis("a.elf", &analysis, Some(original.clone())).expect("create");
-    let interrupted = tmp.path().join("interrupted.sqlite");
+    let interrupted = tmp.path().join("interrupted 50%25 #1.sqlite");
     copy_of_interrupted_change(&original, &interrupted);
+    // The header can name the new number of pages before all of them are in the file.
+    let mut content = std::fs::read(&interrupted).unwrap();
+    content[28..32].copy_from_slice(&1_000_000_u32.to_be_bytes());
+    std::fs::write(&interrupted, content).unwrap();
 
     let mut db = SqlAnalysisDb::from_existing_sqlite_db(&interrupted, None).expect("open");
     let comments = db

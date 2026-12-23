@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::ErrorKind,
+    io::{ErrorKind, Read as _},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use oms_platform_user::canonicalize;
 use oms_sdk::CancelSignal;
 use rusqlite::{
     Connection, ErrorCode, OpenFlags,
@@ -102,8 +103,11 @@ impl SqlAnalysisDb {
             None => Connection::open_in_memory()?,
         };
         harden_sqlite_connection(&conn)?;
-        init_schema(&conn)?;
-        populate_from_analysis(&conn, input_path_display, analysis)?;
+        // One transaction, so that an interrupted creation leaves a file without anything in it.
+        let tx = conn.unchecked_transaction()?;
+        init_schema(&tx)?;
+        populate_from_analysis(&tx, input_path_display, analysis)?;
+        tx.commit()?;
         share_with_others(&conn)?;
         Ok(Self {
             conn,
@@ -117,29 +121,18 @@ impl SqlAnalysisDb {
         existing_path: &Path,
         output_db_path: Option<PathBuf>,
     ) -> Result<Self, DisasmError> {
-        let existing = check_is_analysis_db(existing_path)?;
-        let target_path = output_db_path.unwrap_or_else(|| existing_path.to_path_buf());
-        let conn = if target_path == existing_path {
-            drop(existing);
-            open_checked(&target_path, false)?
+        let existing = check_is_analysis_db(existing_path, false)?;
+        let copy_path = output_db_path.filter(|path| !is_same_file(existing_path, path));
+        let (conn, path) = if let Some(copy_path) = copy_path {
+            let conn = copy_analysis(&existing, existing_path, &copy_path)?;
+            (conn, copy_path)
         } else {
-            check_replaceable(&target_path)?;
-            let mut conn = open_output(&target_path)?;
-            let copied = Backup::new(&existing, &mut conn)?.step(ALL_PAGES)?;
-            if copied != StepResult::Done {
-                return Err(DisasmError::Sqlite(format!(
-                    "failed copying `{}`: another program uses it",
-                    existing_path.display()
-                )));
-            }
-            conn
+            drop(existing);
+            (open_in_place(existing_path)?, existing_path.to_path_buf())
         };
-        harden_sqlite_connection(&conn)?;
-        init_schema(&conn)?;
-        share_with_others(&conn)?;
         Ok(Self {
             conn,
-            output_db_path: Some(target_path),
+            output_db_path: Some(path),
             dirty: false,
         })
     }
@@ -366,41 +359,84 @@ const ANALYSIS_TABLES: &str =
     "'binary_info', 'sections', 'symbols', 'functions', 'instructions', 'strings', 'xrefs'";
 const ANALYSIS_TABLE_COUNT: i64 = 7;
 
+/// How a rollback journal of SQLite starts.
+const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+
+const TABLES_ARE_MISSING: &str = "its tables are missing";
+
 /// Refuse a file that is no analysis database, before anything in it is changed. Projects often
 /// contain other SQLite databases. Returns the connection to read it.
-fn check_is_analysis_db(path: &Path) -> Result<Connection, DisasmError> {
-    let open = |flags| -> Result<(Connection, i64), rusqlite::Error> {
+fn check_is_analysis_db(path: &Path, may_be_unused: bool) -> Result<Connection, DisasmError> {
+    let open = |flags| -> Result<(Connection, bool), rusqlite::Error> {
         let conn = Connection::open_with_flags(path, flags)?;
-        let count = count_analysis_tables(&conn)?;
-        Ok((conn, count))
+        let is_accepted = is_accepted(&conn, may_be_unused)?;
+        Ok((conn, is_accepted))
     };
-    let opened = open(OpenFlags::SQLITE_OPEN_READ_ONLY).or_else(|error| {
-        let was_interrupted = error.sqlite_error().is_some_and(|error| {
-            error.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
-        });
-        // A program ended in the middle of a change. Nobody can read the file before SQLite has
-        // undone that change, and for this it has to write.
-        if was_interrupted {
-            open(OpenFlags::SQLITE_OPEN_READ_WRITE)
-        } else {
-            Err(error)
-        }
+    let mut opened = open(OpenFlags::SQLITE_OPEN_READ_ONLY);
+    let was_interrupted = opened.as_ref().is_err_and(|error| {
+        error.sqlite_extended_error_code() == Some(rusqlite::ffi::SQLITE_READONLY_ROLLBACK)
     });
+    // A program ended in the middle of a change. Nobody can read the file before SQLite has undone
+    // that change, and for this it has to write. In a file of another program it must not.
+    if was_interrupted {
+        let may_undo = (may_be_unused && was_empty_before_change(path))
+            || has_analysis_tables_in_change(path).map_err(|error| cannot_open(path, &error))?;
+        if !may_undo {
+            return Err(not_an_analysis_db(path, TABLES_ARE_MISSING));
+        }
+        opened = open(OpenFlags::SQLITE_OPEN_READ_WRITE);
+    }
     match opened {
-        Ok((conn, ANALYSIS_TABLE_COUNT)) => Ok(conn),
-        Ok(_) => Err(not_an_analysis_db(path, "its tables are missing")),
-        Err(error) => Err(not_an_analysis_db(path, &error.to_string())),
+        Ok((conn, true)) => Ok(conn),
+        Ok(_) => Err(not_an_analysis_db(path, TABLES_ARE_MISSING)),
+        Err(error) => Err(cannot_open(path, &error)),
     }
 }
 
-fn count_analysis_tables(conn: &Connection) -> Result<i64, rusqlite::Error> {
-    conn.query_row(
+/// Whether the interrupted change was the first one in the file. Undoing it only empties the file.
+fn was_empty_before_change(path: &Path) -> bool {
+    let read_journal = || -> std::io::Result<bool> {
+        let mut journal = canonicalize(path)?.into_os_string();
+        journal.push("-journal");
+        // The magic number, 8 other bytes, and how many pages the database had before.
+        let mut header = [0; 20];
+        File::open(journal)?.read_exact(&mut header)?;
+        Ok(header.starts_with(&JOURNAL_MAGIC) && header.ends_with(&[0; 4]))
+    };
+    read_journal().unwrap_or(false)
+}
+
+/// Look for the tables in a file with an interrupted change, without undoing the change. SQLite
+/// ignores the journal of an immutable file and does not write to it.
+fn has_analysis_tables_in_change(path: &Path) -> Result<bool, rusqlite::Error> {
+    let name = path
+        .to_str()
+        .ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?
+        .replace('%', "%25")
+        .replace('?', "%3f")
+        .replace('#', "%23");
+    let conn = Connection::open_with_flags(
+        format!("file:{name}?immutable=1"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    // The file can be shorter than its header says already. Only this setting accepts that.
+    conn.execute_batch("PRAGMA writable_schema = ON;")?;
+    has_analysis_tables(&conn)
+}
+
+fn is_accepted(conn: &Connection, may_be_unused: bool) -> Result<bool, rusqlite::Error> {
+    Ok(has_analysis_tables(conn)? || (may_be_unused && is_unused(conn)?))
+}
+
+fn has_analysis_tables(conn: &Connection) -> Result<bool, rusqlite::Error> {
+    let count: i64 = conn.query_row(
         &format!(
             "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ({ANALYSIS_TABLES})"
         ),
         [],
         |row| row.get(0),
-    )
+    )?;
+    Ok(count == ANALYSIS_TABLE_COUNT)
 }
 
 /// Whether nothing was ever stored in the database, as in a new file.
@@ -421,6 +457,86 @@ fn not_an_analysis_db(path: &Path, reason: &str) -> DisasmError {
     ))
 }
 
+fn cannot_open(path: &Path, error: &rusqlite::Error) -> DisasmError {
+    match error.sqlite_error_code() {
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => DisasmError::Sqlite(format!(
+            "cannot open `{}` now: another program uses it",
+            path.display()
+        )),
+        Some(ErrorCode::NotADatabase) => not_an_analysis_db(path, &error.to_string()),
+        _ => DisasmError::Sqlite(format!("failed opening `{}`: {error}", path.display())),
+    }
+}
+
+/// Whether both names lead to the same file, also through a link.
+#[cfg(unix)]
+fn is_same_file(first: &Path, second: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let identity = |path: &Path| -> Option<(u64, u64)> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some((metadata.dev(), metadata.ino()))
+    };
+    identity(first).is_some_and(|first| identity(second) == Some(first))
+}
+
+/// Whether both names lead to the same file, also through a link or in another letter case. The
+/// standard library does not give the number of a file here, so a second hard link is not found.
+/// [`copy_analysis`] then fails, because it cannot read the file that it has locked.
+#[cfg(not(unix))]
+fn is_same_file(first: &Path, second: &Path) -> bool {
+    canonicalize(first).is_ok_and(|first| canonicalize(second).ok() == Some(first))
+}
+
+/// Open an analysis to use it in its own file.
+fn open_in_place(path: &Path) -> Result<Connection, DisasmError> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    if check_and_complete(&conn).map_err(|error| cannot_open(path, &error))? {
+        Ok(conn)
+    } else {
+        Err(not_an_analysis_db(path, TABLES_ARE_MISSING))
+    }
+}
+
+/// Add what an analysis lacks, and return `false` if the opened file is no analysis. Another
+/// program can put a file there after every check of the path, so the check and the change are one
+/// transaction. It takes the write lock only if something is missing, because others can read the
+/// file at the same time.
+fn check_and_complete(conn: &Connection) -> Result<bool, rusqlite::Error> {
+    restrict_connection(conn)?;
+    let tx = conn.unchecked_transaction()?;
+    if !has_analysis_tables(&tx)? {
+        return Ok(false);
+    }
+    init_schema(&tx)?;
+    tx.commit()?;
+    use_rollback_journal(conn)?;
+    Ok(true)
+}
+
+/// Write a copy of `existing` to `copy_path` and open it.
+fn copy_analysis(
+    existing: &Connection,
+    existing_path: &Path,
+    copy_path: &Path,
+) -> Result<Connection, DisasmError> {
+    check_replaceable(copy_path)?;
+    let mut conn = open_output(copy_path)?;
+    let copied = Backup::new(existing, &mut conn)?.step(ALL_PAGES)?;
+    if copied != StepResult::Done {
+        return Err(DisasmError::Sqlite(format!(
+            "failed copying `{}`: another program uses it, or output_db is the same file",
+            existing_path.display()
+        )));
+    }
+    harden_sqlite_connection(&conn)?;
+    let tx = conn.unchecked_transaction()?;
+    init_schema(&tx)?;
+    tx.commit()?;
+    share_with_others(&conn)?;
+    Ok(conn)
+}
+
 /// Open the file for a new analysis, and create it if there is none.
 fn open_output(path: &Path) -> Result<Connection, DisasmError> {
     match File::create_new(path) {
@@ -437,22 +553,23 @@ fn open_output(path: &Path) -> Result<Connection, DisasmError> {
 }
 
 /// Open a database to write in it. Another program can put a file there after every check of the
-/// path, so the opened file itself is checked before the first write. Nobody else can change it
-/// until [`share_with_others`].
+/// path, so the opened file itself is checked before the first write. No other program can change
+/// it until [`share_with_others`].
+///
+/// On Linux and macOS there is one gap: the lock ends early if this process opens and closes the
+/// same file in another way than with SQLite, as the tool does to read its input.
 fn open_checked(path: &Path, may_be_unused: bool) -> Result<Connection, DisasmError> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let is_accepted = conn
         .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
-        .and_then(|()| {
-            Ok(count_analysis_tables(&conn)? == ANALYSIS_TABLE_COUNT
-                || (may_be_unused && is_unused(&conn)?))
-        })
-        .map_err(|error| not_an_analysis_db(path, &error.to_string()))?;
+        .and_then(|()| is_accepted(&conn, may_be_unused))
+        .map_err(|error| cannot_open(path, &error))?;
     if !is_accepted {
-        return Err(not_an_analysis_db(path, "its tables are missing"));
+        return Err(not_an_analysis_db(path, TABLES_ARE_MISSING));
     }
-    // The lock stays because of the locking mode.
-    conn.execute_batch("COMMIT;")?;
+    // The lock stays because of the locking mode. A commit would write a first page to a new file,
+    // and `was_empty_before_change` needs it to be empty until the first real change.
+    conn.execute_batch("ROLLBACK;")?;
     Ok(conn)
 }
 
@@ -465,7 +582,7 @@ fn share_with_others(conn: &Connection) -> Result<(), DisasmError> {
 /// Refuse to write a new analysis over a file that is something else.
 fn check_replaceable(path: &Path) -> Result<(), DisasmError> {
     match std::fs::metadata(path) {
-        Ok(meta) if meta.len() > 0 => check_is_analysis_db(path).map(drop),
+        Ok(meta) if meta.len() > 0 => check_is_analysis_db(path, true).map(drop),
         Ok(_) => Ok(()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(DisasmError::Sqlite(format!(
@@ -475,7 +592,18 @@ fn check_replaceable(path: &Path) -> Result<(), DisasmError> {
     }
 }
 
-fn harden_sqlite_connection(conn: &Connection) -> Result<(), DisasmError> {
+fn harden_sqlite_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
+    restrict_connection(conn)?;
+    use_rollback_journal(conn)
+}
+
+/// Keep the whole database in one file. This writes to a database that has a write-ahead log.
+fn use_rollback_journal(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch("PRAGMA journal_mode = DELETE;")
+}
+
+/// Set what SQL can do on this connection. This does not touch the file.
+fn restrict_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER, false)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
@@ -487,8 +615,7 @@ fn harden_sqlite_connection(conn: &Connection) -> Result<(), DisasmError> {
     )?;
     conn.set_limit(Limit::SQLITE_LIMIT_EXPR_DEPTH, SQLITE_MAX_EXPR_DEPTH)?;
     conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
-    conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA foreign_keys = ON;")?;
-    Ok(())
+    conn.execute_batch("PRAGMA foreign_keys = ON;")
 }
 
 fn run_readonly_select_raw(
@@ -565,6 +692,8 @@ fn run_readonly_select_raw(
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::Transaction;
+
     use super::*;
     use crate::native_analyzer::{BinaryFormat, Endian};
 
@@ -579,7 +708,7 @@ mod tests {
         std::fs::read(path).expect("read")
     }
 
-    fn write_analysis(path: &Path) {
+    fn create_analysis(path: &Path) -> Result<SqlAnalysisDb, DisasmError> {
         let analysis = BinaryAnalysis {
             format: BinaryFormat::Elf64,
             arch: "x86_64".to_owned(),
@@ -594,7 +723,46 @@ mod tests {
             strings: Vec::new(),
             xrefs: Vec::new(),
         };
-        SqlAnalysisDb::from_analysis("a.elf", &analysis, Some(path.to_path_buf())).expect("create");
+        SqlAnalysisDb::from_analysis("a.elf", &analysis, Some(path.to_path_buf()))
+    }
+
+    fn write_analysis(path: &Path) {
+        create_analysis(path).expect("create");
+    }
+
+    fn journal_of(path: &Path) -> PathBuf {
+        let mut name = path.as_os_str().to_owned();
+        name.push("-journal");
+        PathBuf::from(name)
+    }
+
+    /// Copy the files of `conn` in the middle of a large change, as if its program ended there.
+    fn copy_interrupted_change(
+        conn: &Connection,
+        original: &Path,
+        copy: &Path,
+        change: impl FnOnce(&Transaction<'_>),
+    ) {
+        // A small cache makes SQLite write into the file before the commit.
+        conn.execute_batch("PRAGMA cache_size = 1; PRAGMA cache_spill = 1;")
+            .expect("small cache");
+        let tx = conn.unchecked_transaction().expect("begin");
+        change(&tx);
+        std::fs::copy(original, copy).expect("copy");
+        std::fs::copy(journal_of(original), journal_of(copy)).expect("copy the journal");
+    }
+
+    fn read_comments(conn: &Connection) {
+        conn.execute_batch("BEGIN; SELECT count(*) FROM comments;")
+            .expect("read");
+    }
+
+    fn assert_in_use(opened: Result<SqlAnalysisDb, DisasmError>) {
+        let error = opened.map(drop).expect_err("another connection uses it");
+        assert!(
+            matches!(&error, DisasmError::Sqlite(message) if message.contains("another program uses it")),
+            "got {error:?}"
+        );
     }
 
     #[test]
@@ -617,6 +785,7 @@ mod tests {
         let before = write_foreign(&path);
         open_output(&path).expect_err("the file belongs to another program");
         open_checked(&path, false).expect_err("the file belongs to another program");
+        open_in_place(&path).expect_err("the file belongs to another program");
         assert_eq!(std::fs::read(&path).expect("read"), before);
     }
 
@@ -629,7 +798,9 @@ mod tests {
         other.busy_timeout(Duration::ZERO).expect("busy timeout");
         let change = "CREATE TABLE mine (id INTEGER)";
         other.execute_batch(change).expect_err("it is locked");
-        init_schema(&conn).expect("write");
+        let tx = conn.unchecked_transaction().expect("begin");
+        init_schema(&tx).expect("write");
+        tx.commit().expect("commit");
         share_with_others(&conn).expect("unlock");
         other.execute_batch(change).expect("it is free again");
     }
@@ -650,5 +821,168 @@ mod tests {
         assert_eq!(read_info(copied), read_info(original));
         let files = std::fs::read_dir(tmp.path()).expect("list").count();
         assert_eq!(files, 2, "no journal stays behind");
+    }
+
+    #[test]
+    fn an_analysis_opens_while_another_connection_reads_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("own.sqlite");
+        write_analysis(&path);
+        let reader = Connection::open(&path).expect("open");
+        read_comments(&reader);
+        let mut db = SqlAnalysisDb::from_existing_sqlite_db(&path, None).expect("open");
+        db.query_readonly("SELECT count(*) AS n FROM binary_info")
+            .expect("query");
+    }
+
+    #[test]
+    fn an_incomplete_analysis_that_is_being_read_is_reported_as_in_use() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("own.sqlite");
+        write_analysis(&path);
+        let reader = Connection::open(&path).expect("open");
+        reader
+            .execute_batch("DROP INDEX idx_comments_addr;")
+            .expect("drop an index");
+        read_comments(&reader);
+        assert_in_use(SqlAnalysisDb::from_existing_sqlite_db(&path, None));
+        reader.execute_batch("COMMIT;").expect("end the read");
+        SqlAnalysisDb::from_existing_sqlite_db(&path, None).expect("it is free again");
+        let indexes: i64 = reader
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'idx_comments_addr'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(indexes, 1);
+    }
+
+    #[test]
+    fn a_locked_analysis_is_reported_as_in_use() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("own.sqlite");
+        write_analysis(&path);
+        let writer = Connection::open(&path).expect("open");
+        writer.execute_batch("BEGIN EXCLUSIVE;").expect("lock");
+        assert_in_use(SqlAnalysisDb::from_existing_sqlite_db(&path, None));
+    }
+
+    #[test]
+    fn an_output_that_is_being_read_is_reported_as_in_use() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("own.sqlite");
+        write_analysis(&path);
+        let reader = Connection::open(&path).expect("open");
+        read_comments(&reader);
+        assert_in_use(create_analysis(&path));
+    }
+
+    #[test]
+    fn tables_are_added_together_or_not_at_all() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("own.sqlite");
+        write_analysis(&path);
+        let conn = Connection::open(&path).expect("open");
+        // The index takes the name of the last table, so that it cannot be created.
+        conn.execute_batch(
+            "DROP TABLE comments; DROP TABLE function_renames;
+             CREATE INDEX function_renames ON sections(name);",
+        )
+        .expect("change");
+        SqlAnalysisDb::from_existing_sqlite_db(&path, None)
+            .map(drop)
+            .expect_err("a table cannot be created");
+        let tables: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'comments'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count");
+        assert_eq!(tables, 0);
+    }
+
+    #[test]
+    fn a_file_of_an_interrupted_creation_can_be_used_again() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let original = tmp.path().join("new.sqlite");
+        let interrupted = tmp.path().join("interrupted.sqlite");
+        let conn = open_output(&original).expect("a new file");
+        copy_interrupted_change(&conn, &original, &interrupted, |tx| {
+            init_schema(tx).expect("create the tables");
+            tx.execute_batch(
+                "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < 5000)
+                 INSERT INTO comments (addr, comment) SELECT x, printf('%.*c', 200, 'a') FROM n;",
+            )
+            .expect("fill");
+        });
+        let size = std::fs::metadata(&interrupted).expect("metadata").len();
+        assert!(size > 0, "a part of the change is in the file");
+        write_analysis(&interrupted);
+
+        let unused = tmp.path().join("unused.sqlite");
+        Connection::open(&unused)
+            .and_then(|conn| conn.execute_batch("BEGIN EXCLUSIVE; COMMIT;"))
+            .expect("create a database without content");
+        let size = std::fs::metadata(&unused).expect("metadata").len();
+        assert!(size > 0, "it has a first page");
+        write_analysis(&unused);
+    }
+
+    #[test]
+    fn an_interrupted_change_of_another_program_is_not_undone() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let original = tmp.path().join("original.sqlite");
+        write_foreign(&original);
+        let foreign = tmp.path().join("app.sqlite");
+        let conn = Connection::open(&original).expect("open");
+        copy_interrupted_change(&conn, &original, &foreign, |tx| {
+            tx.execute_batch(
+                "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM n WHERE x < 5000)
+                 INSERT INTO functions SELECT x, printf('%.*c', 200, 'a') FROM n;",
+            )
+            .expect("fill");
+        });
+        let own = tmp.path().join("own.sqlite");
+        write_analysis(&own);
+        let read = || {
+            [foreign.clone(), journal_of(&foreign)].map(|path| std::fs::read(path).expect("read"))
+        };
+        let before = read();
+        for opened in [
+            SqlAnalysisDb::from_existing_sqlite_db(&foreign, None),
+            SqlAnalysisDb::from_existing_sqlite_db(&own, Some(foreign.clone())),
+            create_analysis(&foreign),
+        ] {
+            let error = opened.map(drop).expect_err("it belongs to another program");
+            assert!(
+                matches!(&error, DisasmError::InvalidArgument(_)),
+                "got {error:?}"
+            );
+            assert!(read() == before, "the files are not changed");
+        }
+    }
+
+    #[test]
+    fn an_output_that_is_the_input_under_another_name_is_opened_in_place() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let own = tmp.path().join("own.sqlite");
+        write_analysis(&own);
+        // On Windows a second hard link is not recognized.
+        #[cfg(unix)]
+        let other_name = {
+            let link = tmp.path().join("link.sqlite");
+            std::fs::hard_link(&own, &link).expect("link");
+            link
+        };
+        #[cfg(not(unix))]
+        let other_name = tmp.path().join("OWN.sqlite");
+        let mut db = SqlAnalysisDb::from_existing_sqlite_db(&own, Some(other_name)).expect("open");
+        assert_eq!(db.output_db_path(), Some(own.as_path()));
+        let info = db
+            .query_readonly("SELECT key FROM binary_info")
+            .expect("query");
+        assert_ne!(info.rows.len(), 0);
     }
 }
