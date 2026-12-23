@@ -1,11 +1,12 @@
 //! Tables of the analysis database and how they are filled.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Transaction, params};
 
 use crate::{native_analyzer::BinaryAnalysis, types::DisasmError};
 
-pub(super) fn init_schema(conn: &Connection) -> Result<(), DisasmError> {
-    conn.execute_batch(
+/// Add the tables and indexes that are missing. If none is, this only reads.
+pub(super) fn init_schema(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+    tx.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS binary_info (
             key   TEXT PRIMARY KEY,
@@ -102,8 +103,7 @@ pub(super) fn init_schema(conn: &Connection) -> Result<(), DisasmError> {
         CREATE INDEX IF NOT EXISTS idx_xrefs_to ON xrefs(to_addr);
         CREATE INDEX IF NOT EXISTS idx_comments_addr ON comments(addr);
         ",
-    )?;
-    Ok(())
+    )
 }
 
 fn u64_to_sql_i64(val: u64) -> i64 {
@@ -111,12 +111,10 @@ fn u64_to_sql_i64(val: u64) -> i64 {
 }
 
 pub(super) fn populate_from_analysis(
-    conn: &Connection,
+    tx: &Transaction<'_>,
     input_path_display: &str,
     analysis: &BinaryAnalysis,
 ) -> Result<(), DisasmError> {
-    let tx = conn.unchecked_transaction()?;
-
     tx.execute("DELETE FROM binary_info", [])?;
     tx.execute("DELETE FROM sections", [])?;
     tx.execute("DELETE FROM symbols", [])?;
@@ -255,6 +253,5 @@ pub(super) fn populate_from_analysis(
         }
     }
 
-    tx.commit()?;
     Ok(())
 }
