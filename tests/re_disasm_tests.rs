@@ -2603,3 +2603,153 @@ async fn from_analysis_rejects_dos_trigger_output_db_fast_and_releases_locks() {
             .expect("no exclusive lock may remain held after refusal");
     }
 }
+
+#[test]
+fn tampered_sqlite_sequence_is_rejected_in_both_strict_output_and_existing_analysis_modes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let analysis = analyze_binary_bytes(&build_synthetic_elf64_x86_64()).expect("analyze");
+
+    // Control (CS-53): a clean analysis DB containing SQLite's unmodified `sqlite_sequence`
+    // opens in `ExistingAnalysis` mode and can be replaced in `StrictOutput` mode.
+    let clean_path = tmp.path().join("clean_sqlite_sequence.sqlite");
+    SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(clean_path.clone()))
+        .expect("create clean baseline");
+    {
+        let raw = rusqlite::Connection::open(&clean_path).expect("open clean");
+        let seq_sql: String = raw
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("baseline must contain sqlite_sequence");
+        assert_eq!(seq_sql, "CREATE TABLE sqlite_sequence(name,seq)");
+    }
+    SqlAnalysisDb::from_existing_sqlite_db(&clean_path, None)
+        .expect("clean DB with sqlite_sequence opens in ExistingAnalysis mode");
+    SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(clean_path))
+        .expect("clean DB with sqlite_sequence can be replaced in StrictOutput mode");
+
+    let cases: &[(&str, &str)] = &[
+        (
+            "virtual_table",
+            "UPDATE sqlite_master
+             SET sql = 'CREATE VIRTUAL TABLE sqlite_sequence USING fts5(name, seq)'
+             WHERE type = 'table' AND name = 'sqlite_sequence';",
+        ),
+        (
+            "generated_column",
+            "UPDATE sqlite_master
+             SET sql = 'CREATE TABLE sqlite_sequence(name, seq, evil GENERATED ALWAYS AS (printf(''%.*c'', 100, ''a'')) VIRTUAL)'
+             WHERE type = 'table' AND name = 'sqlite_sequence';",
+        ),
+        (
+            "shorthand_generated_column",
+            "UPDATE sqlite_master
+             SET sql = 'CREATE TABLE sqlite_sequence(name, seq AS (printf(''%.*c'', 100, ''a'')))'
+             WHERE type = 'table' AND name = 'sqlite_sequence';",
+        ),
+        (
+            "check_constraint",
+            "UPDATE sqlite_master
+             SET sql = 'CREATE TABLE sqlite_sequence(name, seq CHECK (length(name) >= 0))'
+             WHERE type = 'table' AND name = 'sqlite_sequence';",
+        ),
+        (
+            "expression_default",
+            "UPDATE sqlite_master
+             SET sql = 'CREATE TABLE sqlite_sequence(name, seq DEFAULT (printf(''%.*c'', 100, ''a'')))'
+             WHERE type = 'table' AND name = 'sqlite_sequence';",
+        ),
+        (
+            "foreign_key_on_delete_restrict",
+            "INSERT INTO sqlite_sequence (name, seq) VALUES ('comments', 1);
+             UPDATE sqlite_master
+             SET sql = 'CREATE TABLE sqlite_sequence(name, seq REFERENCES functions(id) ON DELETE RESTRICT)'
+             WHERE type = 'table' AND name = 'sqlite_sequence';",
+        ),
+        (
+            "foreign_key_on_delete_cascade",
+            "INSERT INTO sqlite_sequence (name, seq) VALUES ('comments', 1);
+             UPDATE sqlite_master
+             SET sql = 'CREATE TABLE sqlite_sequence(name, seq, FOREIGN KEY(seq) REFERENCES functions(id) ON DELETE CASCADE)'
+             WHERE type = 'table' AND name = 'sqlite_sequence';",
+        ),
+        (
+            "extra_column",
+            "UPDATE sqlite_master
+             SET sql = 'CREATE TABLE sqlite_sequence(name, seq, extra)'
+             WHERE type = 'table' AND name = 'sqlite_sequence';",
+        ),
+        (
+            "swapped_columns",
+            "UPDATE sqlite_master
+             SET sql = 'CREATE TABLE sqlite_sequence(seq, name)'
+             WHERE type = 'table' AND name = 'sqlite_sequence';",
+        ),
+        (
+            "explicit_index_on_sqlite_sequence",
+            "CREATE INDEX idx_seq_probe ON functions(name);
+             UPDATE sqlite_master
+             SET tbl_name = 'sqlite_sequence',
+                 sql = 'CREATE INDEX idx_seq_probe ON sqlite_sequence(name)'
+             WHERE type = 'index' AND name = 'idx_seq_probe';",
+        ),
+    ];
+
+    for (label, tamper_sql) in cases {
+        let path = tmp.path().join(format!("tampered_seq_{label}.sqlite"));
+        SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(path.clone()))
+            .expect("create baseline");
+        {
+            let raw = rusqlite::Connection::open(&path).expect("raw open");
+            raw.execute_batch(&format!(
+                "PRAGMA writable_schema = ON;
+                 {tamper_sql}
+                 PRAGMA writable_schema = OFF;"
+            ))
+            .expect("tamper sqlite_sequence offline");
+        }
+        let before = std::fs::read(&path).expect("read before");
+
+        let strict_err = SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(path.clone()))
+            .map(|_| ())
+            .expect_err(&format!(
+                "from_analysis (StrictOutput) must reject tampered sqlite_sequence `{label}`"
+            ));
+        assert!(
+            matches!(
+                &strict_err,
+                DisasmError::InvalidArgument(msg)
+                    if msg.contains("is not an analysis database of this tool:")
+                        && !msg.contains("not a database")
+            ),
+            "StrictOutput case `{label}` expected schema validation InvalidArgument, got {strict_err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read after StrictOutput refusal"),
+            before,
+            "StrictOutput refusal for `{label}` must leave database unmodified"
+        );
+
+        let existing_err = SqlAnalysisDb::from_existing_sqlite_db(&path, None)
+            .map(|_| ())
+            .expect_err(&format!(
+                "from_existing_sqlite_db (ExistingAnalysis) must reject tampered sqlite_sequence `{label}`"
+            ));
+        assert!(
+            matches!(
+                &existing_err,
+                DisasmError::InvalidArgument(msg)
+                    if msg.contains("is not an analysis database of this tool:")
+                        && !msg.contains("not a database")
+            ),
+            "ExistingAnalysis case `{label}` expected schema validation InvalidArgument, got {existing_err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read after ExistingAnalysis refusal"),
+            before,
+            "ExistingAnalysis refusal for `{label}` must leave database unmodified"
+        );
+    }
+}

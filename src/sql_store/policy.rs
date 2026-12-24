@@ -52,6 +52,9 @@ enum SqlToken {
     StringLit,
     Semicolon,
     Dot,
+    LParen,
+    RParen,
+    Comma,
     Other,
 }
 
@@ -199,6 +202,24 @@ fn tokenize_sql(sql: &str) -> Result<Vec<SqlToken>, DisasmError> {
 
         if byte == b'.' {
             tokens.push(SqlToken::Dot);
+            i += 1;
+            continue;
+        }
+
+        if byte == b'(' {
+            tokens.push(SqlToken::LParen);
+            i += 1;
+            continue;
+        }
+
+        if byte == b')' {
+            tokens.push(SqlToken::RParen);
+            i += 1;
+            continue;
+        }
+
+        if byte == b',' {
+            tokens.push(SqlToken::Comma);
             i += 1;
             continue;
         }
@@ -473,12 +494,7 @@ pub(super) enum InternalSqlPolicy {
     VacuumInto,
 }
 
-/// Validate that a `sqlite_master.sql` table definition is a plain `CREATE TABLE <expected_table>`
-/// statement without virtual tables, generated columns, foreign keys, or `CHECK` constraints.
-pub(super) fn is_plain_create_table_ddl(sql: &str, expected_table: &str) -> bool {
-    let Ok(tokens) = tokenize_sql(sql) else {
-        return false;
-    };
+fn is_plain_create_table_tokens(tokens: &[SqlToken], expected_table: &str) -> bool {
     let Some(SqlToken::Word(first)) = tokens.first() else {
         return false;
     };
@@ -491,10 +507,11 @@ pub(super) fn is_plain_create_table_ddl(sql: &str, expected_table: &str) -> bool
     if !first.eq_ignore_ascii_case("CREATE")
         || !second.eq_ignore_ascii_case("TABLE")
         || !table_ident.eq_ignore_ascii_case(expected_table)
+        || !matches!(tokens.get(3), Some(SqlToken::LParen))
     {
         return false;
     }
-    for tok in &tokens {
+    for tok in tokens {
         if matches!(tok, SqlToken::Semicolon) {
             return false;
         }
@@ -508,6 +525,41 @@ pub(super) fn is_plain_create_table_ddl(sql: &str, expected_table: &str) -> bool
         }
     }
     true
+}
+
+/// Validate that a `sqlite_master.sql` table definition is a plain `CREATE TABLE <expected_table>`
+/// statement without virtual tables, generated columns, foreign keys, or `CHECK` constraints.
+pub(super) fn is_plain_create_table_ddl(sql: &str, expected_table: &str) -> bool {
+    let Ok(tokens) = tokenize_sql(sql) else {
+        return false;
+    };
+    is_plain_create_table_tokens(&tokens, expected_table)
+}
+
+/// Validate that a `sqlite_master.sql` definition for `sqlite_sequence` is strictly a plain
+/// `CREATE TABLE sqlite_sequence(name, seq)` declaration without constraints, defaults,
+/// generated columns, virtual table clauses, or extra columns.
+pub(super) fn is_plain_sqlite_sequence_ddl(sql: &str) -> bool {
+    let Ok(tokens) = tokenize_sql(sql) else {
+        return false;
+    };
+    if !is_plain_create_table_tokens(&tokens, "sqlite_sequence") {
+        return false;
+    }
+    matches!(
+        tokens.as_slice(),
+        [
+            SqlToken::Word(_),
+            SqlToken::Word(_),
+            SqlToken::Word(_) | SqlToken::Ident(_),
+            SqlToken::LParen,
+            col_name,
+            SqlToken::Comma,
+            col_seq,
+            SqlToken::RParen,
+        ] if token_ident_str(col_name).is_some_and(|col| col.eq_ignore_ascii_case("name"))
+            && token_ident_str(col_seq).is_some_and(|col| col.eq_ignore_ascii_case("seq"))
+    )
 }
 
 /// Validate that a `sqlite_master.sql` index definition is a plain non-partial `CREATE INDEX`
@@ -573,9 +625,9 @@ pub(super) fn is_plain_create_index_ddl(
             return false;
         };
         tokens.len() == idx + 7
-            && matches!(tokens.get(idx + 4), Some(SqlToken::Other))
+            && matches!(tokens.get(idx + 4), Some(SqlToken::LParen))
             && col_ident.eq_ignore_ascii_case(col)
-            && matches!(tokens.get(idx + 6), Some(SqlToken::Other))
+            && matches!(tokens.get(idx + 6), Some(SqlToken::RParen))
     } else {
         true
     }

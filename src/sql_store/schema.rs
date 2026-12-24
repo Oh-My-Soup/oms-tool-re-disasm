@@ -6,11 +6,16 @@ use rusqlite::{Connection, params};
 
 use crate::{
     native_analyzer::BinaryAnalysis,
-    sql_store::policy::{is_plain_create_index_ddl, is_plain_create_table_ddl},
+    sql_store::policy::{
+        is_plain_create_index_ddl, is_plain_create_table_ddl, is_plain_sqlite_sequence_ddl,
+    },
 };
 
 /// Maximum `sqlite_master` entries scanned when validating an analysis database schema.
 const MAX_SCHEMA_OBJECTS: usize = 64;
+
+/// SQLite internal sequence table created automatically for `AUTOINCREMENT` columns.
+const SQLITE_SEQUENCE_TABLE: &str = "sqlite_sequence";
 
 const TABLES_ARE_MISSING: &str = "its tables are missing";
 const UNSAFE_SCHEMA_REASON: &str = "it contains unexpected or unsafe schema objects";
@@ -36,7 +41,7 @@ pub(super) enum SchemaVerdict {
 }
 
 /// Core read-only analysis tables required in every OMS analysis database.
-pub(super) const CORE_ANALYSIS_TABLES: [&str; 7] = [
+const CORE_ANALYSIS_TABLES: [&str; 7] = [
     "binary_info",
     "sections",
     "symbols",
@@ -47,7 +52,7 @@ pub(super) const CORE_ANALYSIS_TABLES: [&str; 7] = [
 ];
 
 /// All tables belonging to the OMS analysis database schema (7 core + 2 annotation tables).
-pub(super) const ALL_ANALYSIS_TABLES: [&str; 9] = [
+const ALL_ANALYSIS_TABLES: [&str; 9] = [
     "binary_info",
     "sections",
     "symbols",
@@ -60,7 +65,7 @@ pub(super) const ALL_ANALYSIS_TABLES: [&str; 9] = [
 ];
 
 /// Named indexes belonging to the OMS analysis database schema: `(index_name, table_name, column)`.
-pub(super) const SCHEMA_INDEXES: [(&str, &str, &str); 8] = [
+const SCHEMA_INDEXES: [(&str, &str, &str); 8] = [
     ("idx_functions_addr", "functions", "addr"),
     ("idx_functions_name", "functions", "name"),
     ("idx_symbols_name", "symbols", "name"),
@@ -429,22 +434,33 @@ pub(super) fn validate_schema(
 
         match obj_type.as_str() {
             "table" => {
-                if name.eq_ignore_ascii_case("sqlite_sequence") {
-                    continue;
-                }
-                let Some(canonical) = canonical_analysis_table(&name) else {
+                let is_sqlite_sequence = name.eq_ignore_ascii_case(SQLITE_SEQUENCE_TABLE);
+                let canonical = if is_sqlite_sequence {
+                    SQLITE_SEQUENCE_TABLE
+                } else if let Some(canonical) = canonical_analysis_table(&name) {
+                    canonical
+                } else {
                     unsafe_reason = Some(UNSAFE_SCHEMA_REASON);
                     continue;
                 };
+                if !tbl_name.eq_ignore_ascii_case(canonical) {
+                    return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
+                }
                 let Some(ddl) = sql.as_deref() else {
                     return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
                 };
-                if !is_plain_create_table_ddl(ddl, canonical) {
+                let valid_ddl = if is_sqlite_sequence {
+                    is_plain_sqlite_sequence_ddl(ddl)
+                } else {
+                    is_plain_create_table_ddl(ddl, canonical)
+                };
+                if !valid_ddl {
                     return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
                 }
-                if !present_tables.contains(&canonical) {
-                    present_tables.push(canonical);
+                if present_tables.contains(&canonical) {
+                    return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
                 }
+                present_tables.push(canonical);
                 if is_core_analysis_table(canonical) {
                     core_tables_found.insert(canonical);
                 }
@@ -465,6 +481,10 @@ pub(super) fn validate_schema(
                     };
                     Some(col)
                 } else {
+                    if canonical_analysis_table(&tbl_name).is_none() {
+                        unsafe_reason = Some(UNSAFE_SCHEMA_REASON);
+                        continue;
+                    }
                     None
                 };
                 if !is_plain_create_index_ddl(ddl, &name, &tbl_name, expected_col) {
@@ -556,6 +576,7 @@ fn validate_table_pragmas(
 
     let mut stmt = conn.prepare("SELECT name, dflt_value, hidden FROM pragma_table_xinfo(?1)")?;
     let mut rows = stmt.query(params![table_name])?;
+    let mut actual_columns_in_order = Vec::new();
     let mut actual_columns = BTreeSet::new();
     while let Some(row) = rows.next()? {
         let col_name: String = row.get(0)?;
@@ -567,14 +588,26 @@ fn validate_table_pragmas(
             ));
         }
         if let Some(default) = dflt_value.as_deref() {
-            if !is_safe_column_default(default) {
+            if table_name == SQLITE_SEQUENCE_TABLE || !is_safe_column_default(default) {
                 return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
             }
         }
-        actual_columns.insert(col_name.to_ascii_lowercase());
+        let lower = col_name.to_ascii_lowercase();
+        if table_name == SQLITE_SEQUENCE_TABLE {
+            actual_columns_in_order.push(lower);
+            if actual_columns_in_order.len() > 2 {
+                return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
+            }
+        } else {
+            actual_columns.insert(lower);
+        }
     }
 
-    if matches!(mode, SchemaMode::StrictOutput) {
+    if table_name == SQLITE_SEQUENCE_TABLE {
+        if actual_columns_in_order.as_slice() != ["name", "seq"] {
+            return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
+        }
+    } else if matches!(mode, SchemaMode::StrictOutput) {
         let Some(expected) = expected_table_columns(table_name) else {
             return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
         };
@@ -639,4 +672,180 @@ fn is_unused(conn: &Connection) -> Result<bool, rusqlite::Error> {
     let entries: i64 =
         conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))?;
     Ok(entries == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::{Connection, config::DbConfig};
+
+    use super::*;
+
+    fn open_with_tampered_sqlite_sequence(path: &std::path::Path, tamper_sql: &str) -> Connection {
+        {
+            let setup = Connection::open(path).expect("open setup connection");
+            init_schema(&setup).expect("init baseline schema");
+            setup
+                .execute_batch(&format!(
+                    "PRAGMA writable_schema = ON;
+                     {tamper_sql}
+                     PRAGMA writable_schema = OFF;"
+                ))
+                .expect("apply writable_schema tamper");
+        }
+        let conn = Connection::open(path).expect("reopen tampered db");
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+            .expect("set defensive");
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
+            .expect("disable trusted schema");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("enable foreign keys");
+        conn
+    }
+
+    #[test]
+    fn sqlite_sequence_pragmas_reject_tampered_definitions_without_ddl_precheck() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Control (CS-53): SQLite's own unmodified `sqlite_sequence` passes pragma validation
+        // in both schema modes.
+        let clean_path = tmp.path().join("clean_seq.sqlite");
+        let clean = open_with_tampered_sqlite_sequence(&clean_path, "");
+        for mode in [SchemaMode::StrictOutput, SchemaMode::ExistingAnalysis] {
+            assert_eq!(
+                validate_table_pragmas(&clean, SQLITE_SEQUENCE_TABLE, mode)
+                    .expect("clean pragma validation"),
+                SchemaVerdict::Accepted,
+                "clean sqlite_sequence must pass pragma validation in {mode:?}"
+            );
+        }
+
+        let cases = [
+            (
+                "foreign_key_restrict",
+                "UPDATE sqlite_master
+                 SET sql = 'CREATE TABLE sqlite_sequence(name, seq REFERENCES functions(id) ON DELETE RESTRICT)'
+                 WHERE type = 'table' AND name = 'sqlite_sequence';",
+                SchemaVerdict::Rejected("it contains foreign key constraints"),
+            ),
+            (
+                "foreign_key_cascade",
+                "UPDATE sqlite_master
+                 SET sql = 'CREATE TABLE sqlite_sequence(name, seq, FOREIGN KEY(seq) REFERENCES functions(id) ON DELETE CASCADE)'
+                 WHERE type = 'table' AND name = 'sqlite_sequence';",
+                SchemaVerdict::Rejected("it contains foreign key constraints"),
+            ),
+            (
+                "generated_column",
+                "UPDATE sqlite_master
+                 SET sql = 'CREATE TABLE sqlite_sequence(name, seq, evil GENERATED ALWAYS AS (printf(''%.*c'', 100, ''a'')) VIRTUAL)'
+                 WHERE type = 'table' AND name = 'sqlite_sequence';",
+                SchemaVerdict::Rejected("it contains generated or hidden columns"),
+            ),
+            (
+                "expression_default",
+                "UPDATE sqlite_master
+                 SET sql = 'CREATE TABLE sqlite_sequence(name, seq DEFAULT (printf(''%.*c'', 100, ''a'')))'
+                 WHERE type = 'table' AND name = 'sqlite_sequence';",
+                SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON),
+            ),
+            (
+                "literal_default",
+                "UPDATE sqlite_master
+                 SET sql = 'CREATE TABLE sqlite_sequence(name, seq DEFAULT 0)'
+                 WHERE type = 'table' AND name = 'sqlite_sequence';",
+                SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON),
+            ),
+            (
+                "extra_column",
+                "UPDATE sqlite_master
+                 SET sql = 'CREATE TABLE sqlite_sequence(name, seq, extra)'
+                 WHERE type = 'table' AND name = 'sqlite_sequence';",
+                SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON),
+            ),
+            (
+                "swapped_columns",
+                "UPDATE sqlite_master
+                 SET sql = 'CREATE TABLE sqlite_sequence(seq, name)'
+                 WHERE type = 'table' AND name = 'sqlite_sequence';",
+                SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON),
+            ),
+            (
+                "missing_column",
+                "UPDATE sqlite_master
+                 SET sql = 'CREATE TABLE sqlite_sequence(name)'
+                 WHERE type = 'table' AND name = 'sqlite_sequence';",
+                SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON),
+            ),
+        ];
+
+        for (label, tamper_sql, expected) in cases {
+            let path = tmp.path().join(format!("{label}.sqlite"));
+            let conn = open_with_tampered_sqlite_sequence(&path, tamper_sql);
+            for mode in [SchemaMode::StrictOutput, SchemaMode::ExistingAnalysis] {
+                assert_eq!(
+                    validate_table_pragmas(&conn, SQLITE_SEQUENCE_TABLE, mode)
+                        .expect("pragma validation must run cleanly"),
+                    expected,
+                    "case `{label}` in {mode:?}"
+                );
+                assert_eq!(
+                    validate_schema(&conn, mode, true).expect("full schema validation"),
+                    SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON),
+                    "full validate_schema must also reject `{label}` at DDL layer in {mode:?}"
+                );
+                assert_eq!(
+                    validate_schema(&conn, mode, false).expect("ddl-only schema validation"),
+                    SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON),
+                    "ddl-only validate_schema must reject `{label}` in {mode:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sqlite_sequence_ddl_and_catalog_metadata_tampering_is_rejected() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        let cases = [
+            (
+                "null_sql",
+                "UPDATE sqlite_master
+                 SET sql = NULL
+                 WHERE type = 'table' AND name = 'sqlite_sequence';",
+            ),
+            (
+                "mismatched_tbl_name",
+                "UPDATE sqlite_master
+                 SET tbl_name = 'functions'
+                 WHERE type = 'table' AND name = 'sqlite_sequence';",
+            ),
+            (
+                "virtual_table",
+                "UPDATE sqlite_master
+                 SET sql = 'CREATE VIRTUAL TABLE sqlite_sequence USING fts5(name, seq)'
+                 WHERE type = 'table' AND name = 'sqlite_sequence';",
+            ),
+        ];
+
+        for (label, tamper_sql) in cases {
+            let path = tmp.path().join(format!("meta_{label}.sqlite"));
+            let setup = Connection::open(&path).expect("open setup");
+            init_schema(&setup).expect("init baseline");
+            setup
+                .execute_batch(&format!(
+                    "PRAGMA writable_schema = ON;
+                     {tamper_sql}"
+                ))
+                .expect("tamper sqlite_master");
+            // Validate with writable_schema = ON (matching `has_valid_schema_in_change`) so
+            // `validate_schema` inspects the exact crafted catalog row directly.
+            for mode in [SchemaMode::StrictOutput, SchemaMode::ExistingAnalysis] {
+                assert_eq!(
+                    validate_schema(&setup, mode, false).expect("validate crafted catalog row"),
+                    SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON),
+                    "crafted catalog row `{label}` must be rejected in {mode:?}"
+                );
+            }
+        }
+    }
 }
