@@ -368,7 +368,7 @@ pub(super) fn classify_database(
     mode: SchemaMode,
 ) -> Result<SchemaVerdict, rusqlite::Error> {
     if may_be_unused && is_unused(conn)? {
-        return Ok(SchemaVerdict::Accepted);
+        return check_page_integrity(conn);
     }
     let verdict = validate_schema(conn, mode, true)?;
     if verdict == SchemaVerdict::Accepted && mode == SchemaMode::StrictOutput {
