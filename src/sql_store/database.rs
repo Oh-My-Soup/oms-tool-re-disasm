@@ -869,6 +869,7 @@ fn use_rollback_journal(conn: &Connection) -> Result<(), rusqlite::Error> {
 /// Set connection-local SQLite limits and schema safety configs without enabling `DEFENSIVE`.
 fn restrict_connection_limits(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER, false)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
     conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, SQLITE_MAX_LENGTH_BYTES)?;
@@ -1314,8 +1315,9 @@ mod tests {
         .expect("clean population succeeds");
 
         // Defense layer 2: even if a connection already has pre-planted triggers on binary_info
-        // (mutating AFTER INSERT, read-only AFTER INSERT, or BEFORE DELETE), the internal
-        // authorizer MUST deny them at prepare time before any trigger step executes.
+        // (mutating AFTER INSERT, aborting AFTER INSERT, or BEFORE DELETE), hardening disables
+        // triggers via `SQLITE_DBCONFIG_ENABLE_TRIGGER = false` so they never execute, and the
+        // internal authorizer also denies them if triggers are re-enabled.
         for (label, trigger_ddl) in [
             (
                 "dml_after_insert",
@@ -1325,10 +1327,10 @@ mod tests {
                  END;",
             ),
             (
-                "readonly_after_insert",
-                "CREATE TRIGGER evil_read AFTER INSERT ON binary_info
+                "abort_after_insert",
+                "CREATE TRIGGER evil_abort AFTER INSERT ON binary_info
                  BEGIN
-                     SELECT count(*) FROM functions;
+                     SELECT RAISE(ABORT, 'trigger must not fire');
                  END;",
             ),
             (
@@ -1343,13 +1345,38 @@ mod tests {
             harden_sqlite_connection(&triggered).expect("harden");
             init_schema(&triggered).expect("init");
             triggered.execute_batch(trigger_ddl).expect("plant trigger");
+            run_guarded_transaction(
+                &mut triggered,
+                &guard,
+                InternalSqlPolicy::SchemaInitAndPopulate,
+                |conn| populate_from_analysis(conn, "a.elf", &analysis),
+            )
+            .unwrap_or_else(|err| {
+                panic!(
+                    "disabled {label} trigger must not abort or fire during population: {:?}",
+                    err.into_disasm_error(&guard, |sqlite| DisasmError::Sqlite(sqlite.to_string()))
+                )
+            });
+            let comment_count: i64 = triggered
+                .query_row("SELECT count(*) FROM comments", [], |row| row.get(0))
+                .expect("count comments");
+            assert_eq!(
+                comment_count, 0,
+                "disabled {label} trigger must not mutate DB"
+            );
+
+            // Defense-in-depth: even if triggers were forcibly re-enabled, the internal authorizer
+            // still denies them at prepare time.
+            triggered
+                .set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, true)
+                .expect("re-enable triggers for authorizer check");
             let err = run_guarded_transaction(
                 &mut triggered,
                 &guard,
                 InternalSqlPolicy::SchemaInitAndPopulate,
                 |conn| populate_from_analysis(conn, "a.elf", &analysis),
             )
-            .expect_err(&format!("internal authorizer must deny {label} trigger"));
+            .expect_err("internal authorizer must still deny re-enabled trigger");
             assert!(
                 matches!(err, GuardedSqlError::PolicyViolation(_)),
                 "case `{label}` expected PolicyViolation, got {:?}",

@@ -1733,26 +1733,23 @@ async fn sqlite_zeroblob_limit_recursive_cte_timeout_preplanted_trigger_and_file
     let comment_insert = "INSERT INTO comments (addr, comment) VALUES (4198400, 'harmless note')";
     let comment_insert_access =
         classify_and_validate_sql(comment_insert).expect("valid comment INSERT");
-    let trig_err = reopened
+    let insert_res = reopened
         .execute_validated_sql_with_timeout(
             comment_insert,
             &comment_insert_access,
             10,
             Duration::from_secs(2),
         )
-        .expect_err("pre-planted AFTER INSERT ON comments trigger MUST be denied by authorizer");
-    assert!(
-        matches!(trig_err, DisasmError::SqlPolicyViolation(_)),
-        "expected SqlPolicyViolation when trigger fires, got {trig_err:?}"
-    );
+        .expect("INSERT succeeds because triggers are disabled via SQLITE_DBCONFIG_ENABLE_TRIGGER");
+    assert_eq!(insert_res.rows_affected, Some(1));
 
-    // Confirm `functions` rows survived untouched!
+    // Confirm `functions` rows survived untouched (the disabled trigger never fired)!
     let check_fn = reopened
         .query_readonly("SELECT COUNT(*) AS cnt FROM functions")
         .expect("count functions");
     assert!(
         check_fn.rows[0]["cnt"].as_i64().unwrap_or(0) >= 2,
-        "functions table must not be modified by blocked trigger"
+        "functions table must not be modified by disabled trigger"
     );
 
     // 4. Oversized input file (> MAX_INPUT_BINARY_BYTES) rejected via metadata BEFORE std::fs::read!
@@ -2414,37 +2411,65 @@ fn from_analysis_rejects_output_db_with_unsafe_schema_objects() {
 }
 
 #[test]
-fn readonly_trigger_on_comments_is_denied_by_query_authorizer() {
+fn planted_trigger_on_comments_does_not_execute_and_insert_with_cte_succeeds() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let analysis = analyze_binary_bytes(&build_synthetic_elf64_x86_64()).expect("analyze");
-    let path = tmp.path().join("readonly_trigger.sqlite");
+    let path = tmp.path().join("trigger_disabled.sqlite");
     SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(path.clone())).expect("create db");
 
-    // Plant a trigger that only runs a SELECT (no DML), which previously bypassed the
-    // authorizer because ctx.accessor was only checked for Insert/Update/Delete.
+    // Plant a trigger that aborts any INSERT on `comments` if triggers were enabled.
     {
         let raw_conn = rusqlite::Connection::open(&path).expect("raw open");
         raw_conn
             .execute_batch(
-                "CREATE TRIGGER evil_read_trigger AFTER INSERT ON comments
+                "CREATE TRIGGER evil_abort_trigger AFTER INSERT ON comments
                  BEGIN
-                     SELECT count(*) FROM functions;
+                     SELECT RAISE(ABORT, 'trigger must not fire');
                  END;",
             )
-            .expect("plant readonly trigger");
+            .expect("plant trigger");
     }
 
     let mut reopened =
         SqlAnalysisDb::from_existing_sqlite_db(&path, None).expect("reopen analysis db");
-    let sql = "INSERT INTO comments (addr, comment) VALUES (4198400, 'harmless note')";
-    let access =
-        oms_tool_re_disasm::classify_and_validate_sql(sql).expect("valid annotation insert");
-    let err = reopened
-        .execute_validated_sql_with_timeout(sql, &access, 10, Duration::from_secs(2))
-        .expect_err("read-only trigger must be denied by SQLite authorizer");
+
+    // Because `SQLITE_DBCONFIG_ENABLE_TRIGGER` is disabled, inserting into `comments` succeeds
+    // without executing the planted trigger.
+    let direct_insert = "INSERT INTO comments (addr, comment) VALUES (4198400, 'harmless note')";
+    let direct_access = oms_tool_re_disasm::classify_and_validate_sql(direct_insert)
+        .expect("valid annotation insert");
+    reopened
+        .execute_validated_sql_with_timeout(
+            direct_insert,
+            &direct_access,
+            10,
+            Duration::from_secs(2),
+        )
+        .expect("insert must succeed with triggers disabled");
+
+    // `INSERT ... WITH` CTEs legitimately populate SQLite's authorizer accessor with the CTE name
+    // and must succeed while triggers remain disabled.
+    let cte_insert = "INSERT INTO comments (addr, comment) WITH f AS (SELECT addr, name FROM functions) SELECT addr, name FROM f";
+    let cte_access = oms_tool_re_disasm::classify_and_validate_sql(cte_insert)
+        .expect("valid CTE annotation insert");
+    reopened
+        .execute_validated_sql_with_timeout(cte_insert, &cte_access, 10, Duration::from_secs(2))
+        .expect("INSERT with WITH CTE must succeed");
+
+    let verify_sql = "SELECT count(*) FROM comments";
+    let verify_access =
+        oms_tool_re_disasm::classify_and_validate_sql(verify_sql).expect("valid select");
+    let res = reopened
+        .execute_validated_sql_with_timeout(verify_sql, &verify_access, 10, Duration::from_secs(2))
+        .expect("count comments");
     assert!(
-        matches!(err, DisasmError::SqlPolicyViolation(_)),
-        "expected SqlPolicyViolation for read-only trigger, got {err:?}"
+        res.rows
+            .first()
+            .and_then(|row| row.values().next())
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|count| count >= 2),
+        "expected both direct and WITH-CTE comment rows to be inserted, got {:?}",
+        res.rows
     );
 }
 

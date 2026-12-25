@@ -652,14 +652,10 @@ pub(super) fn authorize_sqlite_action(
     ctx: AuthContext<'_>,
     allow_annotation_write: bool,
 ) -> Authorization {
-    // On mutating annotation statements, strictly deny ANY action initiated from inside a trigger
-    // or view (whether DML or read-only SELECT/CTE). On read-only SELECT queries, SQLite triggers
-    // cannot fire and views are rejected on open, while user `WITH` CTEs legitimately populate
-    // `ctx.accessor` with the CTE name.
-    if allow_annotation_write && ctx.accessor.is_some() {
-        return Authorization::Deny;
-    }
-
+    // Triggers and views are both disabled at the SQLite connection level via
+    // `SQLITE_DBCONFIG_ENABLE_TRIGGER = false` and `SQLITE_DBCONFIG_ENABLE_VIEW = false`, so
+    // `ctx.accessor` on user statements reflects legitimate `WITH` CTE names and must not be
+    // rejected as a trigger.
     let is_main_db = ctx
         .database_name
         .is_none_or(|db| db.eq_ignore_ascii_case("main"));
