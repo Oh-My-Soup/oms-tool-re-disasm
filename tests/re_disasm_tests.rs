@@ -2908,3 +2908,115 @@ fn from_analysis_rejects_output_db_with_noncanonical_table_constraints_or_column
         );
     }
 }
+
+#[test]
+fn from_analysis_rejects_planted_empty_schema_db_with_duplicate_freelist_page() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut analysis = analyze_binary_bytes(&build_synthetic_elf64_x86_64()).expect("analyze");
+    analysis.functions = vec![
+        AnalyzedFunction {
+            name: "main".to_owned(),
+            addr: 0x0040_1000,
+            size: 16,
+            section: ".text".to_owned(),
+            source: "symtab".to_owned(),
+        },
+        AnalyzedFunction {
+            name: "helper".to_owned(),
+            addr: 0x0040_1010,
+            size: 16,
+            section: ".text".to_owned(),
+            source: "symtab".to_owned(),
+        },
+        AnalyzedFunction {
+            name: "backdoor".to_owned(),
+            addr: 0x0040_1020,
+            size: 16,
+            section: ".text".to_owned(),
+            source: "symtab".to_owned(),
+        },
+    ];
+
+    // Control (CS-53): a brand-new output_db path and a clean 0-byte empty file both succeed.
+    let fresh_path = tmp.path().join("fresh.sqlite");
+    let mut fresh_db =
+        SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(fresh_path)).expect("fresh db");
+    let fresh_rows = fresh_db
+        .query_readonly("SELECT name FROM functions ORDER BY addr")
+        .expect("query fresh");
+    assert_eq!(fresh_rows.rows.len(), 3);
+
+    let zero_byte_path = tmp.path().join("empty_zero_bytes.sqlite");
+    std::fs::write(&zero_byte_path, []).expect("create 0-byte file");
+    let mut zero_db = SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(zero_byte_path))
+        .expect("0-byte empty file must succeed");
+    let zero_rows = zero_db
+        .query_readonly("SELECT name FROM functions ORDER BY addr")
+        .expect("query zero-byte db");
+    assert_eq!(zero_rows.rows.len(), 3);
+
+    // Attack: planted SQLite file with empty `sqlite_master` and `schema_version = 0`, whose
+    // freelist trunk lists the same leaf page twice so SQLite would hand it to two tables.
+    let planted_path = tmp.path().join("planted_empty_dup_freelist.sqlite");
+    let page_size: usize = {
+        let setup = rusqlite::Connection::open(&planted_path).expect("open setup");
+        setup
+            .execute_batch(
+                "CREATE TABLE tmp_pad(payload BLOB);
+                 INSERT INTO tmp_pad VALUES (zeroblob(3500));
+                 INSERT INTO tmp_pad VALUES (zeroblob(3500));
+                 INSERT INTO tmp_pad VALUES (zeroblob(3500));
+                 INSERT INTO tmp_pad VALUES (zeroblob(3500));
+                 DROP TABLE tmp_pad;",
+            )
+            .expect("create and drop padding table to populate freelist");
+        let ps: u32 = setup
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .expect("page_size");
+        usize::try_from(ps).expect("page_size fits usize")
+    };
+
+    let mut bytes = std::fs::read(&planted_path).expect("read planted bytes");
+    // Zero schema_version (40..44), user_version (60..64), and application_id (68..72) so the
+    // header looks identical to an unused database with an empty `sqlite_master`.
+    bytes[40..44].copy_from_slice(&0_u32.to_be_bytes());
+    bytes[60..64].copy_from_slice(&0_u32.to_be_bytes());
+    bytes[68..72].copy_from_slice(&0_u32.to_be_bytes());
+
+    let trunk_page = u32::from_be_bytes(bytes[32..36].try_into().expect("trunk page bytes"));
+    assert!(trunk_page > 0, "expected non-zero freelist trunk page");
+    let trunk_off = usize::try_from(trunk_page - 1).expect("trunk fits usize") * page_size;
+    let leaf_count = u32::from_be_bytes(
+        bytes[trunk_off + 4..trunk_off + 8]
+            .try_into()
+            .expect("leaf count bytes"),
+    );
+    assert!(leaf_count >= 2, "expected at least two freelist leaf pages");
+    // Duplicate the first freelist leaf page number into the second slot.
+    let dup_page = [
+        bytes[trunk_off + 8],
+        bytes[trunk_off + 9],
+        bytes[trunk_off + 10],
+        bytes[trunk_off + 11],
+    ];
+    bytes[trunk_off + 12..trunk_off + 16].copy_from_slice(&dup_page);
+    std::fs::write(&planted_path, &bytes).expect("write tampered empty-schema db");
+
+    let err = SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(planted_path.clone()))
+        .map(|_| ())
+        .expect_err("from_analysis must reject empty-schema DB with duplicate freelist page");
+    assert!(
+        matches!(
+            &err,
+            DisasmError::InvalidArgument(msg)
+                if msg.contains("is not an analysis database of this tool:")
+                    && msg.contains("SQLite page integrity verification")
+        ),
+        "expected SQLite page integrity rejection, got {err:?}"
+    );
+    assert_eq!(
+        std::fs::read(&planted_path).expect("read planted after refusal"),
+        bytes,
+        "refused planted empty-schema db must remain unmodified on disk"
+    );
+}
