@@ -26,10 +26,11 @@ use oms_sdk::{
     ToolExecutionContext, default_handshake_info,
 };
 use oms_tool_re_disasm::{
-    BridgeRpcError, BridgeRpcRequest, BridgeRpcResponse, DISASM_SCRIPT_EXEC_HANDLE, DISASM_TOOL_ID,
-    DisasmAction, DisasmError, DisasmInput, DisasmTool, DisasmToolConfig, ExternalBridgeTransport,
-    ExternalDisasmBridge, IDA_WORKER_HANDLE, MODULE_ID, MockExternalBridgeTransport, SqlAnalysisDb,
-    analyze_binary_bytes, analyze_disasm_action, module_manifest_toml,
+    AnalyzedFunction, BridgeRpcError, BridgeRpcRequest, BridgeRpcResponse,
+    DISASM_SCRIPT_EXEC_HANDLE, DISASM_TOOL_ID, DisasmAction, DisasmError, DisasmInput, DisasmTool,
+    DisasmToolConfig, ExternalBridgeTransport, ExternalDisasmBridge, IDA_WORKER_HANDLE, MODULE_ID,
+    MockExternalBridgeTransport, SqlAnalysisDb, analyze_binary_bytes, analyze_disasm_action,
+    module_manifest_toml,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 
@@ -2775,6 +2776,135 @@ fn tampered_sqlite_sequence_is_rejected_in_both_strict_output_and_existing_analy
             std::fs::read(&path).expect("read after ExistingAnalysis refusal"),
             before,
             "ExistingAnalysis refusal for `{label}` must leave database unmodified"
+        );
+    }
+}
+
+#[test]
+fn from_analysis_rejects_output_db_with_noncanonical_table_constraints_or_column_types() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut analysis = analyze_binary_bytes(&build_synthetic_elf64_x86_64()).expect("analyze");
+    analysis.functions = vec![
+        AnalyzedFunction {
+            name: "main".to_owned(),
+            addr: 0x0040_1000,
+            size: 16,
+            section: ".text".to_owned(),
+            source: "symtab".to_owned(),
+        },
+        AnalyzedFunction {
+            name: "helper".to_owned(),
+            addr: 0x0040_1010,
+            size: 16,
+            section: ".text".to_owned(),
+            source: "symtab".to_owned(),
+        },
+        AnalyzedFunction {
+            name: "backdoor".to_owned(),
+            addr: 0x0040_1020,
+            size: 16,
+            section: ".text".to_owned(),
+            source: "symtab".to_owned(),
+        },
+    ];
+
+    // Control (CS-53): replacing a clean canonical output_db succeeds and stores all 3 functions.
+    let clean_path = tmp.path().join("clean_canonical.sqlite");
+    SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(clean_path.clone()))
+        .expect("create initial canonical db");
+    let mut replaced = SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(clean_path))
+        .expect("replacing clean canonical output_db must succeed");
+    let stored = replaced
+        .query_readonly("SELECT name FROM functions ORDER BY addr")
+        .expect("query stored functions");
+    let stored_names: Vec<&str> = stored
+        .rows
+        .iter()
+        .filter_map(|row| row.get("name").and_then(serde_json::Value::as_str))
+        .collect();
+    assert_eq!(stored_names, vec!["main", "helper", "backdoor"]);
+
+    let cases: &[(&str, &str)] = &[
+        (
+            "unique_section_on_conflict_ignore",
+            "DROP TABLE functions;
+             CREATE TABLE functions (
+                 id       INTEGER PRIMARY KEY,
+                 name     TEXT NOT NULL,
+                 addr     INTEGER NOT NULL,
+                 addr_hex TEXT NOT NULL,
+                 size     INTEGER NOT NULL,
+                 section  TEXT NOT NULL,
+                 source   TEXT NOT NULL,
+                 UNIQUE (section) ON CONFLICT IGNORE
+             );
+             CREATE INDEX idx_functions_addr ON functions(addr);
+             CREATE INDEX idx_functions_name ON functions(name);",
+        ),
+        (
+            "altered_column_type",
+            "DROP TABLE functions;
+             CREATE TABLE functions (
+                 id       INTEGER PRIMARY KEY,
+                 name     TEXT NOT NULL,
+                 addr     TEXT NOT NULL,
+                 addr_hex TEXT NOT NULL,
+                 size     INTEGER NOT NULL,
+                 section  TEXT NOT NULL,
+                 source   TEXT NOT NULL
+             );
+             CREATE INDEX idx_functions_addr ON functions(addr);
+             CREATE INDEX idx_functions_name ON functions(name);",
+        ),
+        (
+            "column_level_unique_constraint",
+            "DROP TABLE functions;
+             CREATE TABLE functions (
+                 id       INTEGER PRIMARY KEY,
+                 name     TEXT NOT NULL UNIQUE,
+                 addr     INTEGER NOT NULL,
+                 addr_hex TEXT NOT NULL,
+                 size     INTEGER NOT NULL,
+                 section  TEXT NOT NULL,
+                 source   TEXT NOT NULL
+             );
+             CREATE INDEX idx_functions_addr ON functions(addr);
+             CREATE INDEX idx_functions_name ON functions(name);",
+        ),
+        (
+            "unique_index_on_functions_name",
+            "DROP INDEX idx_functions_name;
+             CREATE UNIQUE INDEX idx_functions_name ON functions(name);",
+        ),
+    ];
+
+    for (label, ddl) in cases {
+        let path = tmp.path().join(format!("planted_{label}.sqlite"));
+        SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(path.clone()))
+            .expect("create baseline db");
+        {
+            let raw = rusqlite::Connection::open(&path).expect("raw open");
+            raw.execute_batch(ddl).expect("plant non-canonical schema");
+        }
+        let before = std::fs::read(&path).expect("read before");
+
+        let err = SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(path.clone()))
+            .map(|_| ())
+            .expect_err(&format!(
+                "from_analysis (StrictOutput) must reject planted `{label}`"
+            ));
+        assert!(
+            matches!(
+                &err,
+                DisasmError::InvalidArgument(msg)
+                    if msg.contains("is not an analysis database of this tool:")
+            ),
+            "case `{label}` returned unexpected error: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read after refusal"),
+            before,
+            "refused `{label}` output_db must remain unmodified on disk"
         );
     }
 }

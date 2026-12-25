@@ -24,8 +24,10 @@ const UNSAFE_SCHEMA_REASON: &str = "it contains unexpected or unsafe schema obje
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SchemaMode {
     /// Target database being replaced or freshly persisted (`from_analysis`, `copy_analysis`
-    /// destination, or `save`). Rejects triggers, views, virtual tables, generated columns,
-    /// foreign keys, `CHECK` constraints, expression indexes, and any unexpected table/index/column.
+    /// destination, or `save`). Compares every `sqlite_master` row against an in-memory database
+    /// initialized with [`init_schema`], refusing any row not present in the canonical schema
+    /// (such as triggers, views, virtual tables, altered column types, extra constraints like
+    /// `UNIQUE`/`ON CONFLICT`, or extra objects) as well as databases missing core tables.
     StrictOutput,
     /// Existing analysis database opened for reading/annotation (`from_existing_sqlite_db`).
     /// Rejects views, virtual tables, generated columns, foreign keys, `CHECK` constraints,
@@ -102,48 +104,6 @@ pub(super) fn is_schema_index_name(index_name: &str) -> bool {
     SCHEMA_INDEXES
         .iter()
         .any(|(idx, _, _)| idx.eq_ignore_ascii_case(index_name))
-}
-
-fn expected_table_columns(table_name: &str) -> Option<&'static [&'static str]> {
-    match table_name {
-        "binary_info" => Some(&["key", "value"]),
-        "sections" => Some(&[
-            "id", "name", "addr", "addr_hex", "offset", "size", "flags", "kind",
-        ]),
-        "symbols" => Some(&[
-            "id", "name", "addr", "addr_hex", "size", "bind", "kind", "section", "source",
-        ]),
-        "functions" => Some(&[
-            "id", "name", "addr", "addr_hex", "size", "section", "source",
-        ]),
-        "instructions" => Some(&[
-            "id",
-            "addr",
-            "addr_hex",
-            "size",
-            "bytes_hex",
-            "mnemonic",
-            "operands",
-            "func_name",
-            "section",
-        ]),
-        "strings" => Some(&[
-            "id", "addr", "addr_hex", "length", "encoding", "value", "section",
-        ]),
-        "xrefs" => Some(&[
-            "id",
-            "from_addr",
-            "from_addr_hex",
-            "to_addr",
-            "to_addr_hex",
-            "kind",
-            "from_func",
-            "to_func",
-        ]),
-        "comments" => Some(&["id", "addr", "comment", "author", "updated_at"]),
-        "function_renames" => Some(&["addr", "new_name", "author", "updated_at"]),
-        _ => None,
-    }
 }
 
 /// Add the tables and indexes that are missing. If none is, this only reads.
@@ -407,9 +367,86 @@ pub(super) fn classify_database(
     validate_schema(conn, mode, true)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SchemaRow {
+    obj_type: String,
+    name: String,
+    tbl_name: String,
+    sql: Option<String>,
+}
+
+fn read_schema_rows(conn: &Connection) -> Result<Option<Vec<SchemaRow>>, rusqlite::Error> {
+    let mut stmt = conn.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master")?;
+    let mut rows = stmt.query([])?;
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next()? {
+        if entries.len() >= MAX_SCHEMA_OBJECTS {
+            return Ok(None);
+        }
+        entries.push(SchemaRow {
+            obj_type: row.get(0)?,
+            name: row.get(1)?,
+            tbl_name: row.get(2)?,
+            sql: row.get(3)?,
+        });
+    }
+    Ok(Some(entries))
+}
+
+fn canonical_strict_schema_rows() -> Result<BTreeSet<SchemaRow>, rusqlite::Error> {
+    let reference = Connection::open_in_memory()?;
+    init_schema(&reference)?;
+    let rows = read_schema_rows(&reference)?.unwrap_or_default();
+    Ok(rows.into_iter().collect())
+}
+
+fn validate_strict_output_schema(conn: &Connection) -> Result<SchemaVerdict, rusqlite::Error> {
+    let canonical = canonical_strict_schema_rows()?;
+    let Some(actual_rows) = read_schema_rows(conn)? else {
+        return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
+    };
+
+    let mut core_tables_found = BTreeSet::new();
+    let mut seen_rows = BTreeSet::new();
+
+    for row in actual_rows {
+        if !canonical.contains(&row) || !seen_rows.insert(row.clone()) {
+            let reason = match row.obj_type.as_str() {
+                "trigger" => "it contains triggers",
+                "view" => "it contains views",
+                _ => UNSAFE_SCHEMA_REASON,
+            };
+            return Ok(SchemaVerdict::Rejected(reason));
+        }
+        if row.obj_type == "table" {
+            if let Some(canonical_table) = canonical_analysis_table(&row.name) {
+                if is_core_analysis_table(canonical_table) {
+                    core_tables_found.insert(canonical_table);
+                }
+            }
+        }
+    }
+
+    if core_tables_found.len() != CORE_ANALYSIS_TABLES.len() {
+        return Ok(SchemaVerdict::Rejected(TABLES_ARE_MISSING));
+    }
+
+    Ok(SchemaVerdict::Accepted)
+}
+
 pub(super) fn validate_schema(
     conn: &Connection,
     mode: SchemaMode,
+    inspect_pragmas: bool,
+) -> Result<SchemaVerdict, rusqlite::Error> {
+    match mode {
+        SchemaMode::StrictOutput => validate_strict_output_schema(conn),
+        SchemaMode::ExistingAnalysis => validate_existing_analysis_schema(conn, inspect_pragmas),
+    }
+}
+
+fn validate_existing_analysis_schema(
+    conn: &Connection,
     inspect_pragmas: bool,
 ) -> Result<SchemaVerdict, rusqlite::Error> {
     let mut stmt = conn.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master")?;
@@ -418,7 +455,7 @@ pub(super) fn validate_schema(
     let mut row_count: usize = 0;
     let mut core_tables_found = BTreeSet::new();
     let mut present_tables: Vec<&'static str> = Vec::new();
-    let mut explicit_indexes: Vec<(String, String)> = Vec::new();
+    let mut explicit_indexes: Vec<String> = Vec::new();
     let mut unsafe_reason: Option<&'static str> = None;
 
     while let Some(row) = rows.next()? {
@@ -474,30 +511,17 @@ pub(super) fn validate_schema(
                     }
                     continue;
                 };
-                let expected_col = if matches!(mode, SchemaMode::StrictOutput) {
-                    let Some((_, _, col)) = schema_index_spec(&name, &tbl_name) else {
-                        unsafe_reason = Some(UNSAFE_SCHEMA_REASON);
-                        continue;
-                    };
-                    Some(col)
-                } else {
-                    if canonical_analysis_table(&tbl_name).is_none() {
-                        unsafe_reason = Some(UNSAFE_SCHEMA_REASON);
-                        continue;
-                    }
-                    None
-                };
-                if !is_plain_create_index_ddl(ddl, &name, &tbl_name, expected_col) {
+                if canonical_analysis_table(&tbl_name).is_none()
+                    || !is_plain_create_index_ddl(ddl, &name, &tbl_name)
+                {
                     unsafe_reason = Some(UNSAFE_SCHEMA_REASON);
                     continue;
                 }
-                explicit_indexes.push((name, tbl_name));
+                explicit_indexes.push(name);
             }
-            "trigger" => {
-                if matches!(mode, SchemaMode::StrictOutput) {
-                    unsafe_reason = Some("it contains triggers");
-                }
-            }
+            // Existing analysis databases may contain user triggers; opened connections disable
+            // trigger execution via `SQLITE_DBCONFIG_ENABLE_TRIGGER = false`.
+            "trigger" => {}
             "view" => {
                 unsafe_reason = Some("it contains views");
             }
@@ -518,13 +542,13 @@ pub(super) fn validate_schema(
 
     if inspect_pragmas {
         for table_name in &present_tables {
-            let verdict = validate_table_pragmas(conn, table_name, mode)?;
+            let verdict = validate_table_pragmas(conn, table_name)?;
             if !matches!(verdict, SchemaVerdict::Accepted) {
                 return Ok(verdict);
             }
         }
-        for (index_name, tbl_name) in &explicit_indexes {
-            let verdict = validate_index_pragmas(conn, index_name, tbl_name, mode)?;
+        for index_name in &explicit_indexes {
+            let verdict = validate_index_pragmas(conn, index_name)?;
             if !matches!(verdict, SchemaVerdict::Accepted) {
                 return Ok(verdict);
             }
@@ -561,7 +585,6 @@ fn is_safe_column_default(default: &str) -> bool {
 fn validate_table_pragmas(
     conn: &Connection,
     table_name: &'static str,
-    mode: SchemaMode,
 ) -> Result<SchemaVerdict, rusqlite::Error> {
     let fk_count: i64 = conn.query_row(
         "SELECT count(*) FROM pragma_foreign_key_list(?1)",
@@ -577,7 +600,6 @@ fn validate_table_pragmas(
     let mut stmt = conn.prepare("SELECT name, dflt_value, hidden FROM pragma_table_xinfo(?1)")?;
     let mut rows = stmt.query(params![table_name])?;
     let mut actual_columns_in_order = Vec::new();
-    let mut actual_columns = BTreeSet::new();
     while let Some(row) = rows.next()? {
         let col_name: String = row.get(0)?;
         let dflt_value: Option<String> = row.get(1)?;
@@ -592,29 +614,17 @@ fn validate_table_pragmas(
                 return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
             }
         }
-        let lower = col_name.to_ascii_lowercase();
         if table_name == SQLITE_SEQUENCE_TABLE {
-            actual_columns_in_order.push(lower);
+            actual_columns_in_order.push(col_name.to_ascii_lowercase());
             if actual_columns_in_order.len() > 2 {
                 return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
             }
-        } else {
-            actual_columns.insert(lower);
         }
     }
 
-    if table_name == SQLITE_SEQUENCE_TABLE {
-        if actual_columns_in_order.as_slice() != ["name", "seq"] {
-            return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
-        }
-    } else if matches!(mode, SchemaMode::StrictOutput) {
-        let Some(expected) = expected_table_columns(table_name) else {
-            return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
-        };
-        let expected_set: BTreeSet<String> = expected.iter().map(|col| (*col).to_owned()).collect();
-        if actual_columns != expected_set {
-            return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
-        }
+    if table_name == SQLITE_SEQUENCE_TABLE && actual_columns_in_order.as_slice() != ["name", "seq"]
+    {
+        return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
     }
 
     Ok(SchemaVerdict::Accepted)
@@ -623,37 +633,21 @@ fn validate_table_pragmas(
 fn validate_index_pragmas(
     conn: &Connection,
     index_name: &str,
-    tbl_name: &str,
-    mode: SchemaMode,
 ) -> Result<SchemaVerdict, rusqlite::Error> {
     let mut stmt = conn.prepare("SELECT cid, name FROM pragma_index_info(?1)")?;
     let mut rows = stmt.query(params![index_name])?;
-    let mut cols: Vec<(i64, Option<String>)> = Vec::new();
+    let mut has_columns = false;
     while let Some(row) = rows.next()? {
         let cid: i64 = row.get(0)?;
-        let col_name: Option<String> = row.get(1)?;
         // SQLite reports cid == -2 for expression indexes and cid == -1 for rowid.
         if cid < 0 {
             return Ok(SchemaVerdict::Rejected("it contains expression indexes"));
         }
-        cols.push((cid, col_name));
+        has_columns = true;
     }
 
-    if cols.is_empty() {
+    if !has_columns {
         return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
-    }
-
-    if matches!(mode, SchemaMode::StrictOutput) {
-        let Some((_, _, expected_col)) = schema_index_spec(index_name, tbl_name) else {
-            return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
-        };
-        let matches_expected = matches!(
-            cols.as_slice(),
-            [(_, Some(col))] if col.eq_ignore_ascii_case(expected_col)
-        );
-        if !matches_expected {
-            return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
-        }
     }
 
     Ok(SchemaVerdict::Accepted)
@@ -707,15 +701,19 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
 
         // Control (CS-53): SQLite's own unmodified `sqlite_sequence` passes pragma validation
-        // in both schema modes.
+        // and full schema validation in both schema modes.
         let clean_path = tmp.path().join("clean_seq.sqlite");
         let clean = open_with_tampered_sqlite_sequence(&clean_path, "");
+        assert_eq!(
+            validate_table_pragmas(&clean, SQLITE_SEQUENCE_TABLE).expect("clean pragma validation"),
+            SchemaVerdict::Accepted,
+            "clean sqlite_sequence must pass pragma validation"
+        );
         for mode in [SchemaMode::StrictOutput, SchemaMode::ExistingAnalysis] {
             assert_eq!(
-                validate_table_pragmas(&clean, SQLITE_SEQUENCE_TABLE, mode)
-                    .expect("clean pragma validation"),
+                validate_schema(&clean, mode, true).expect("clean full schema validation"),
                 SchemaVerdict::Accepted,
-                "clean sqlite_sequence must pass pragma validation in {mode:?}"
+                "clean sqlite_sequence must pass validate_schema in {mode:?}"
             );
         }
 
@@ -781,17 +779,17 @@ mod tests {
         for (label, tamper_sql, expected) in cases {
             let path = tmp.path().join(format!("{label}.sqlite"));
             let conn = open_with_tampered_sqlite_sequence(&path, tamper_sql);
+            assert_eq!(
+                validate_table_pragmas(&conn, SQLITE_SEQUENCE_TABLE)
+                    .expect("pragma validation must run cleanly"),
+                expected,
+                "case `{label}`"
+            );
             for mode in [SchemaMode::StrictOutput, SchemaMode::ExistingAnalysis] {
-                assert_eq!(
-                    validate_table_pragmas(&conn, SQLITE_SEQUENCE_TABLE, mode)
-                        .expect("pragma validation must run cleanly"),
-                    expected,
-                    "case `{label}` in {mode:?}"
-                );
                 assert_eq!(
                     validate_schema(&conn, mode, true).expect("full schema validation"),
                     SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON),
-                    "full validate_schema must also reject `{label}` at DDL layer in {mode:?}"
+                    "full validate_schema must also reject `{label}` in {mode:?}"
                 );
                 assert_eq!(
                     validate_schema(&conn, mode, false).expect("ddl-only schema validation"),

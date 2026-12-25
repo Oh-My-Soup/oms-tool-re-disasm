@@ -568,7 +568,6 @@ pub(super) fn is_plain_create_index_ddl(
     sql: &str,
     expected_index: &str,
     expected_table: &str,
-    expected_col: Option<&str>,
 ) -> bool {
     let Ok(tokens) = tokenize_sql(sql) else {
         return false;
@@ -594,8 +593,7 @@ pub(super) fn is_plain_create_index_ddl(
     }
 
     let mut idx = 1usize;
-    if expected_col.is_none()
-        && matches!(tokens.get(idx), Some(SqlToken::Word(word)) if word.eq_ignore_ascii_case("UNIQUE"))
+    if matches!(tokens.get(idx), Some(SqlToken::Word(word)) if word.eq_ignore_ascii_case("UNIQUE"))
     {
         idx += 1;
     }
@@ -611,26 +609,10 @@ pub(super) fn is_plain_create_index_ddl(
     let Some(table_ident) = tokens.get(idx + 3).and_then(token_ident_str) else {
         return false;
     };
-    if !index_kw.eq_ignore_ascii_case("INDEX")
-        || !index_ident.eq_ignore_ascii_case(expected_index)
-        || !on_kw.eq_ignore_ascii_case("ON")
-        || !table_ident.eq_ignore_ascii_case(expected_table)
-    {
-        return false;
-    }
-
-    if let Some(col) = expected_col {
-        // Strict mode requires exact `CREATE INDEX <name> ON <table>(<col>)`.
-        let Some(col_ident) = tokens.get(idx + 5).and_then(token_ident_str) else {
-            return false;
-        };
-        tokens.len() == idx + 7
-            && matches!(tokens.get(idx + 4), Some(SqlToken::LParen))
-            && col_ident.eq_ignore_ascii_case(col)
-            && matches!(tokens.get(idx + 6), Some(SqlToken::RParen))
-    } else {
-        true
-    }
+    index_kw.eq_ignore_ascii_case("INDEX")
+        && index_ident.eq_ignore_ascii_case(expected_index)
+        && on_kw.eq_ignore_ascii_case("ON")
+        && table_ident.eq_ignore_ascii_case(expected_table)
 }
 
 fn is_sqlite_schema_table(name: &str) -> bool {
