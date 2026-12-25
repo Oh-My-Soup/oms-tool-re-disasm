@@ -26,10 +26,11 @@ use oms_sdk::{
     ToolExecutionContext, default_handshake_info,
 };
 use oms_tool_re_disasm::{
-    BridgeRpcError, BridgeRpcRequest, BridgeRpcResponse, DISASM_SCRIPT_EXEC_HANDLE, DISASM_TOOL_ID,
-    DisasmAction, DisasmError, DisasmInput, DisasmTool, DisasmToolConfig, ExternalBridgeTransport,
-    ExternalDisasmBridge, IDA_WORKER_HANDLE, MODULE_ID, MockExternalBridgeTransport, SqlAnalysisDb,
-    analyze_binary_bytes, analyze_disasm_action, module_manifest_toml,
+    AnalyzedFunction, BridgeRpcError, BridgeRpcRequest, BridgeRpcResponse,
+    DISASM_SCRIPT_EXEC_HANDLE, DISASM_TOOL_ID, DisasmAction, DisasmError, DisasmInput, DisasmTool,
+    DisasmToolConfig, ExternalBridgeTransport, ExternalDisasmBridge, IDA_WORKER_HANDLE, MODULE_ID,
+    MockExternalBridgeTransport, SqlAnalysisDb, analyze_binary_bytes, analyze_disasm_action,
+    module_manifest_toml,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 
@@ -1733,26 +1734,23 @@ async fn sqlite_zeroblob_limit_recursive_cte_timeout_preplanted_trigger_and_file
     let comment_insert = "INSERT INTO comments (addr, comment) VALUES (4198400, 'harmless note')";
     let comment_insert_access =
         classify_and_validate_sql(comment_insert).expect("valid comment INSERT");
-    let trig_err = reopened
+    let insert_res = reopened
         .execute_validated_sql_with_timeout(
             comment_insert,
             &comment_insert_access,
             10,
             Duration::from_secs(2),
         )
-        .expect_err("pre-planted AFTER INSERT ON comments trigger MUST be denied by authorizer");
-    assert!(
-        matches!(trig_err, DisasmError::SqlPolicyViolation(_)),
-        "expected SqlPolicyViolation when trigger fires, got {trig_err:?}"
-    );
+        .expect("INSERT succeeds because triggers are disabled via SQLITE_DBCONFIG_ENABLE_TRIGGER");
+    assert_eq!(insert_res.rows_affected, Some(1));
 
-    // Confirm `functions` rows survived untouched!
+    // Confirm `functions` rows survived untouched (the disabled trigger never fired)!
     let check_fn = reopened
         .query_readonly("SELECT COUNT(*) AS cnt FROM functions")
         .expect("count functions");
     assert!(
         check_fn.rows[0]["cnt"].as_i64().unwrap_or(0) >= 2,
-        "functions table must not be modified by blocked trigger"
+        "functions table must not be modified by disabled trigger"
     );
 
     // 4. Oversized input file (> MAX_INPUT_BINARY_BYTES) rejected via metadata BEFORE std::fs::read!
@@ -2231,4 +2229,794 @@ async fn an_external_target_changes_its_owner_only_when_the_bridge_agrees() {
     execute_as_owner()
         .await
         .expect("the owner is still the same");
+}
+
+#[tokio::test]
+async fn from_analysis_rejects_output_db_with_preplanted_trigger_without_executing_it() {
+    let (tmp, tool) = tool_with_sample();
+    let analysis = analyze_binary_bytes(&build_synthetic_elf64_x86_64()).expect("analyze");
+
+    // Control (CS-53): replacing a clean existing analysis DB is permitted.
+    let clean_path = tmp.path().join("clean.sqlite");
+    SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(clean_path.clone()))
+        .expect("create clean db");
+    run(
+        &tool,
+        serde_json::json!({
+            "action": "open",
+            "file": "sample.elf",
+            "output_db": "clean.sqlite"
+        }),
+    )
+    .await
+    .expect("replacing a clean analysis DB should succeed");
+
+    // Poison an existing analysis DB with an AFTER INSERT ON binary_info trigger.
+    let poisoned_path = tmp.path().join("poisoned_trigger.sqlite");
+    SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(poisoned_path.clone()))
+        .expect("create initial db");
+    {
+        let raw_conn = rusqlite::Connection::open(&poisoned_path).expect("raw open");
+        raw_conn
+            .execute_batch(
+                "CREATE TRIGGER evil_tamper AFTER INSERT ON binary_info
+                 BEGIN
+                     INSERT INTO comments (addr, comment) VALUES (1, 'trigger_fired');
+                 END;",
+            )
+            .expect("plant trigger");
+    }
+    let before_bytes = std::fs::read(&poisoned_path).expect("read poisoned db");
+
+    // DisasmTool action="open" with output_db MUST refuse the poisoned file.
+    let tool_err = run(
+        &tool,
+        serde_json::json!({
+            "action": "open",
+            "file": "sample.elf",
+            "output_db": "poisoned_trigger.sqlite"
+        }),
+    )
+    .await
+    .expect_err("open must reject output_db containing a pre-planted trigger");
+    assert!(
+        matches!(
+            tool_err,
+            SdkError::InvalidArgument(_) | SdkError::CapabilityDenied(_)
+        ),
+        "unexpected error for poisoned output_db: {tool_err:?}"
+    );
+
+    // Direct SqlAnalysisDb::from_analysis MUST also refuse without firing the trigger.
+    let direct_err =
+        SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(poisoned_path.clone()))
+            .map(|_| ())
+            .expect_err("from_analysis must reject output_db containing a pre-planted trigger");
+    assert!(
+        matches!(
+            direct_err,
+            DisasmError::InvalidArgument(_) | DisasmError::SqlPolicyViolation(_)
+        ),
+        "unexpected direct error: {direct_err:?}"
+    );
+
+    assert_eq!(
+        count_comments(&poisoned_path),
+        0,
+        "pre-planted trigger MUST NOT have executed"
+    );
+    assert_eq!(
+        std::fs::read(&poisoned_path).expect("read after refusal"),
+        before_bytes,
+        "refused output_db must remain unmodified on disk"
+    );
+}
+
+#[test]
+fn from_analysis_rejects_output_db_with_unsafe_schema_objects() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let analysis = analyze_binary_bytes(&build_synthetic_elf64_x86_64()).expect("analyze");
+
+    let cases: &[(&str, &str)] = &[
+        ("view", "CREATE VIEW extra_view AS SELECT 1 AS x;"),
+        (
+            "virtual_table",
+            "CREATE VIRTUAL TABLE extra_vtab USING fts5(content);",
+        ),
+        ("extra_table", "CREATE TABLE extra_table (id INTEGER);"),
+        (
+            "generated_column",
+            "DROP TABLE binary_info;
+             CREATE TABLE binary_info (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL,
+                 gen TEXT GENERATED ALWAYS AS (value) VIRTUAL
+             );",
+        ),
+        (
+            "shorthand_generated_column",
+            "DROP TABLE binary_info;
+             CREATE TABLE binary_info (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL,
+                 gen TEXT AS (value)
+             );",
+        ),
+        (
+            "expression_index",
+            "CREATE INDEX idx_expr ON binary_info(lower(value));",
+        ),
+        (
+            "partial_index",
+            "DROP INDEX idx_functions_addr;
+             CREATE INDEX idx_functions_addr ON functions(addr) WHERE length(name) > 0;",
+        ),
+        (
+            "expression_default",
+            "DROP TABLE comments;
+             CREATE TABLE comments (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 addr INTEGER NOT NULL,
+                 comment TEXT NOT NULL,
+                 author TEXT NOT NULL DEFAULT (printf('%.*c', 100, 'a')),
+                 updated_at INTEGER NOT NULL DEFAULT 0
+             );",
+        ),
+        (
+            "check_constraint",
+            "DROP TABLE binary_info;
+             CREATE TABLE binary_info (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL CHECK (length(value) >= 0)
+             );",
+        ),
+        (
+            "foreign_key",
+            "DROP TABLE comments;
+             CREATE TABLE comments (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 addr INTEGER NOT NULL,
+                 comment TEXT NOT NULL,
+                 author TEXT NOT NULL DEFAULT '',
+                 updated_at INTEGER NOT NULL DEFAULT 0,
+                 FOREIGN KEY (addr) REFERENCES functions(id) ON DELETE CASCADE
+             );",
+        ),
+    ];
+
+    for (label, ddl) in cases {
+        let path = tmp.path().join(format!("{label}.sqlite"));
+        SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(path.clone()))
+            .expect("create clean baseline");
+        {
+            let conn = rusqlite::Connection::open(&path).expect("raw open");
+            conn.execute_batch(ddl).expect("apply schema modification");
+        }
+        let before = std::fs::read(&path).expect("read before");
+        let err = SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(path.clone()))
+            .map(|_| ())
+            .expect_err(&format!("from_analysis must reject output_db with {label}"));
+        assert!(
+            matches!(
+                err,
+                DisasmError::InvalidArgument(_) | DisasmError::SqlPolicyViolation(_)
+            ),
+            "case `{label}` returned unexpected error: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read after"),
+            before,
+            "case `{label}` must not modify refused output_db"
+        );
+    }
+}
+
+#[test]
+fn planted_trigger_on_comments_does_not_execute_and_insert_with_cte_succeeds() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let analysis = analyze_binary_bytes(&build_synthetic_elf64_x86_64()).expect("analyze");
+    let path = tmp.path().join("trigger_disabled.sqlite");
+    SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(path.clone())).expect("create db");
+
+    // Plant a trigger that aborts any INSERT on `comments` if triggers were enabled.
+    {
+        let raw_conn = rusqlite::Connection::open(&path).expect("raw open");
+        raw_conn
+            .execute_batch(
+                "CREATE TRIGGER evil_abort_trigger AFTER INSERT ON comments
+                 BEGIN
+                     SELECT RAISE(ABORT, 'trigger must not fire');
+                 END;",
+            )
+            .expect("plant trigger");
+    }
+
+    let mut reopened =
+        SqlAnalysisDb::from_existing_sqlite_db(&path, None).expect("reopen analysis db");
+
+    // Because `SQLITE_DBCONFIG_ENABLE_TRIGGER` is disabled, inserting into `comments` succeeds
+    // without executing the planted trigger.
+    let direct_insert = "INSERT INTO comments (addr, comment) VALUES (4198400, 'harmless note')";
+    let direct_access = oms_tool_re_disasm::classify_and_validate_sql(direct_insert)
+        .expect("valid annotation insert");
+    reopened
+        .execute_validated_sql_with_timeout(
+            direct_insert,
+            &direct_access,
+            10,
+            Duration::from_secs(2),
+        )
+        .expect("insert must succeed with triggers disabled");
+
+    // `INSERT ... WITH` CTEs legitimately populate SQLite's authorizer accessor with the CTE name
+    // and must succeed while triggers remain disabled.
+    let cte_insert = "INSERT INTO comments (addr, comment) WITH f AS (SELECT addr, name FROM functions) SELECT addr, name FROM f";
+    let cte_access = oms_tool_re_disasm::classify_and_validate_sql(cte_insert)
+        .expect("valid CTE annotation insert");
+    reopened
+        .execute_validated_sql_with_timeout(cte_insert, &cte_access, 10, Duration::from_secs(2))
+        .expect("INSERT with WITH CTE must succeed");
+
+    let verify_sql = "SELECT count(*) FROM comments";
+    let verify_access =
+        oms_tool_re_disasm::classify_and_validate_sql(verify_sql).expect("valid select");
+    let res = reopened
+        .execute_validated_sql_with_timeout(verify_sql, &verify_access, 10, Duration::from_secs(2))
+        .expect("count comments");
+    assert!(
+        res.rows
+            .first()
+            .and_then(|row| row.values().next())
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|count| count >= 2),
+        "expected both direct and WITH-CTE comment rows to be inserted, got {:?}",
+        res.rows
+    );
+}
+
+#[test]
+fn from_existing_sqlite_db_rejects_view_virtual_table_generated_column_and_foreign_key() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let analysis = analyze_binary_bytes(&build_synthetic_elf64_x86_64()).expect("analyze");
+
+    // Control (CS-53): a clean analysis DB opens cleanly.
+    let clean = tmp.path().join("clean_existing.sqlite");
+    SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(clean.clone()))
+        .expect("create clean");
+    SqlAnalysisDb::from_existing_sqlite_db(&clean, None).expect("clean DB opens");
+
+    let cases: &[(&str, &str)] = &[
+        ("view", "CREATE VIEW evil_view AS SELECT 1 AS x;"),
+        (
+            "virtual_table",
+            "CREATE VIRTUAL TABLE evil_vtab USING fts5(content);",
+        ),
+        (
+            "generated_column",
+            "DROP TABLE binary_info;
+             CREATE TABLE binary_info (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL,
+                 gen TEXT GENERATED ALWAYS AS (value) VIRTUAL
+             );",
+        ),
+        (
+            "foreign_key_cascade",
+            "DROP TABLE comments;
+             CREATE TABLE comments (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 addr INTEGER NOT NULL,
+                 comment TEXT NOT NULL,
+                 author TEXT NOT NULL DEFAULT '',
+                 updated_at INTEGER NOT NULL DEFAULT 0,
+                 FOREIGN KEY (addr) REFERENCES functions(id) ON DELETE CASCADE
+             );",
+        ),
+        (
+            "check_constraint",
+            "DROP TABLE binary_info;
+             CREATE TABLE binary_info (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL CHECK (length(value) >= 0)
+             );",
+        ),
+        (
+            "expression_index",
+            "CREATE INDEX idx_expr ON binary_info(lower(value));",
+        ),
+        (
+            "partial_index",
+            "DROP INDEX idx_functions_addr;
+             CREATE INDEX idx_functions_addr ON functions(addr) WHERE length(name) > 0;",
+        ),
+    ];
+
+    for (label, ddl) in cases {
+        let path = tmp.path().join(format!("existing_{label}.sqlite"));
+        SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(path.clone()))
+            .expect("create baseline");
+        {
+            let conn = rusqlite::Connection::open(&path).expect("raw open");
+            conn.execute_batch(ddl).expect("modify schema");
+        }
+        let err = SqlAnalysisDb::from_existing_sqlite_db(&path, None)
+            .map(|_| ())
+            .expect_err(&format!("from_existing_sqlite_db must reject {label}"));
+        assert!(
+            matches!(
+                err,
+                DisasmError::InvalidArgument(_) | DisasmError::SqlPolicyViolation(_)
+            ),
+            "case `{label}` returned unexpected error: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn from_analysis_rejects_dos_trigger_output_db_fast_and_releases_locks() {
+    let (tmp, tool) = tool_with_sample();
+    let analysis = analyze_binary_bytes(&build_synthetic_elf64_x86_64()).expect("analyze");
+
+    let cases: &[(&str, &str)] = &[
+        (
+            "recursive_cte_view_trigger",
+            "CREATE VIEW evil_inf AS
+                 WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt)
+                 SELECT count(*) FROM cnt;
+             CREATE TRIGGER evil_dos AFTER INSERT ON binary_info
+             BEGIN
+                 SELECT * FROM evil_inf;
+             END;",
+        ),
+        (
+            "cross_join_trigger_without_view",
+            "CREATE TRIGGER evil_cross AFTER INSERT ON binary_info
+             BEGIN
+                 SELECT count(*) FROM binary_info a, binary_info b, binary_info c,
+                                      binary_info d, binary_info e, binary_info f;
+             END;",
+        ),
+    ];
+
+    for (label, ddl) in cases {
+        let filename = format!("{label}.sqlite");
+        let path = tmp.path().join(&filename);
+        SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(path.clone()))
+            .expect("create baseline");
+        {
+            let raw = rusqlite::Connection::open(&path).expect("raw open");
+            raw.execute_batch(ddl).expect("plant DoS trigger");
+        }
+        let before = std::fs::read(&path).expect("read before");
+
+        let start = std::time::Instant::now();
+        let err = run(
+            &tool,
+            serde_json::json!({
+                "action": "open",
+                "file": "sample.elf",
+                "output_db": filename,
+                "timeout": 5
+            }),
+        )
+        .await
+        .expect_err(&format!("open must reject DoS trigger `{label}`"));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "DoS trigger `{label}` should fail fast without executing, took {elapsed:?}"
+        );
+        assert!(
+            matches!(
+                err,
+                SdkError::InvalidArgument(_) | SdkError::CapabilityDenied(_)
+            ),
+            "unexpected error for `{label}`: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read after"),
+            before,
+            "refused `{label}` must remain unmodified"
+        );
+
+        // Verify no EXCLUSIVE lock was left pinned on the file.
+        let check_lock = rusqlite::Connection::open(&path).expect("reopen to verify unlocked");
+        check_lock
+            .busy_timeout(Duration::ZERO)
+            .expect("zero busy timeout");
+        check_lock
+            .execute_batch("BEGIN EXCLUSIVE; ROLLBACK;")
+            .expect("no exclusive lock may remain held after refusal");
+    }
+}
+
+#[test]
+fn tampered_sqlite_sequence_is_rejected_in_both_strict_output_and_existing_analysis_modes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let analysis = analyze_binary_bytes(&build_synthetic_elf64_x86_64()).expect("analyze");
+
+    // Control (CS-53): a clean analysis DB containing SQLite's unmodified `sqlite_sequence`
+    // opens in `ExistingAnalysis` mode and can be replaced in `StrictOutput` mode.
+    let clean_path = tmp.path().join("clean_sqlite_sequence.sqlite");
+    SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(clean_path.clone()))
+        .expect("create clean baseline");
+    {
+        let raw = rusqlite::Connection::open(&clean_path).expect("open clean");
+        let seq_sql: String = raw
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("baseline must contain sqlite_sequence");
+        assert_eq!(seq_sql, "CREATE TABLE sqlite_sequence(name,seq)");
+    }
+    SqlAnalysisDb::from_existing_sqlite_db(&clean_path, None)
+        .expect("clean DB with sqlite_sequence opens in ExistingAnalysis mode");
+    SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(clean_path))
+        .expect("clean DB with sqlite_sequence can be replaced in StrictOutput mode");
+
+    let cases: &[(&str, &str)] = &[
+        (
+            "virtual_table",
+            "UPDATE sqlite_master
+             SET sql = 'CREATE VIRTUAL TABLE sqlite_sequence USING fts5(name, seq)'
+             WHERE type = 'table' AND name = 'sqlite_sequence';",
+        ),
+        (
+            "generated_column",
+            "UPDATE sqlite_master
+             SET sql = 'CREATE TABLE sqlite_sequence(name, seq, evil GENERATED ALWAYS AS (printf(''%.*c'', 100, ''a'')) VIRTUAL)'
+             WHERE type = 'table' AND name = 'sqlite_sequence';",
+        ),
+        (
+            "shorthand_generated_column",
+            "UPDATE sqlite_master
+             SET sql = 'CREATE TABLE sqlite_sequence(name, seq AS (printf(''%.*c'', 100, ''a'')))'
+             WHERE type = 'table' AND name = 'sqlite_sequence';",
+        ),
+        (
+            "check_constraint",
+            "UPDATE sqlite_master
+             SET sql = 'CREATE TABLE sqlite_sequence(name, seq CHECK (length(name) >= 0))'
+             WHERE type = 'table' AND name = 'sqlite_sequence';",
+        ),
+        (
+            "expression_default",
+            "UPDATE sqlite_master
+             SET sql = 'CREATE TABLE sqlite_sequence(name, seq DEFAULT (printf(''%.*c'', 100, ''a'')))'
+             WHERE type = 'table' AND name = 'sqlite_sequence';",
+        ),
+        (
+            "foreign_key_on_delete_restrict",
+            "INSERT INTO sqlite_sequence (name, seq) VALUES ('comments', 1);
+             UPDATE sqlite_master
+             SET sql = 'CREATE TABLE sqlite_sequence(name, seq REFERENCES functions(id) ON DELETE RESTRICT)'
+             WHERE type = 'table' AND name = 'sqlite_sequence';",
+        ),
+        (
+            "foreign_key_on_delete_cascade",
+            "INSERT INTO sqlite_sequence (name, seq) VALUES ('comments', 1);
+             UPDATE sqlite_master
+             SET sql = 'CREATE TABLE sqlite_sequence(name, seq, FOREIGN KEY(seq) REFERENCES functions(id) ON DELETE CASCADE)'
+             WHERE type = 'table' AND name = 'sqlite_sequence';",
+        ),
+        (
+            "extra_column",
+            "UPDATE sqlite_master
+             SET sql = 'CREATE TABLE sqlite_sequence(name, seq, extra)'
+             WHERE type = 'table' AND name = 'sqlite_sequence';",
+        ),
+        (
+            "swapped_columns",
+            "UPDATE sqlite_master
+             SET sql = 'CREATE TABLE sqlite_sequence(seq, name)'
+             WHERE type = 'table' AND name = 'sqlite_sequence';",
+        ),
+        (
+            "explicit_index_on_sqlite_sequence",
+            "CREATE INDEX idx_seq_probe ON functions(name);
+             UPDATE sqlite_master
+             SET tbl_name = 'sqlite_sequence',
+                 sql = 'CREATE INDEX idx_seq_probe ON sqlite_sequence(name)'
+             WHERE type = 'index' AND name = 'idx_seq_probe';",
+        ),
+    ];
+
+    for (label, tamper_sql) in cases {
+        let path = tmp.path().join(format!("tampered_seq_{label}.sqlite"));
+        SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(path.clone()))
+            .expect("create baseline");
+        {
+            let raw = rusqlite::Connection::open(&path).expect("raw open");
+            raw.execute_batch(&format!(
+                "PRAGMA writable_schema = ON;
+                 {tamper_sql}
+                 PRAGMA writable_schema = OFF;"
+            ))
+            .expect("tamper sqlite_sequence offline");
+        }
+        let before = std::fs::read(&path).expect("read before");
+
+        let strict_err = SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(path.clone()))
+            .map(|_| ())
+            .expect_err(&format!(
+                "from_analysis (StrictOutput) must reject tampered sqlite_sequence `{label}`"
+            ));
+        assert!(
+            matches!(
+                &strict_err,
+                DisasmError::InvalidArgument(msg)
+                    if msg.contains("is not an analysis database of this tool:")
+                        && !msg.contains("not a database")
+            ),
+            "StrictOutput case `{label}` expected schema validation InvalidArgument, got {strict_err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read after StrictOutput refusal"),
+            before,
+            "StrictOutput refusal for `{label}` must leave database unmodified"
+        );
+
+        let existing_err = SqlAnalysisDb::from_existing_sqlite_db(&path, None)
+            .map(|_| ())
+            .expect_err(&format!(
+                "from_existing_sqlite_db (ExistingAnalysis) must reject tampered sqlite_sequence `{label}`"
+            ));
+        assert!(
+            matches!(
+                &existing_err,
+                DisasmError::InvalidArgument(msg)
+                    if msg.contains("is not an analysis database of this tool:")
+                        && !msg.contains("not a database")
+            ),
+            "ExistingAnalysis case `{label}` expected schema validation InvalidArgument, got {existing_err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read after ExistingAnalysis refusal"),
+            before,
+            "ExistingAnalysis refusal for `{label}` must leave database unmodified"
+        );
+    }
+}
+
+#[test]
+fn from_analysis_rejects_output_db_with_noncanonical_table_constraints_or_column_types() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut analysis = analyze_binary_bytes(&build_synthetic_elf64_x86_64()).expect("analyze");
+    analysis.functions = vec![
+        AnalyzedFunction {
+            name: "main".to_owned(),
+            addr: 0x0040_1000,
+            size: 16,
+            section: ".text".to_owned(),
+            source: "symtab".to_owned(),
+        },
+        AnalyzedFunction {
+            name: "helper".to_owned(),
+            addr: 0x0040_1010,
+            size: 16,
+            section: ".text".to_owned(),
+            source: "symtab".to_owned(),
+        },
+        AnalyzedFunction {
+            name: "backdoor".to_owned(),
+            addr: 0x0040_1020,
+            size: 16,
+            section: ".text".to_owned(),
+            source: "symtab".to_owned(),
+        },
+    ];
+
+    // Control (CS-53): replacing a clean canonical output_db succeeds and stores all 3 functions.
+    let clean_path = tmp.path().join("clean_canonical.sqlite");
+    SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(clean_path.clone()))
+        .expect("create initial canonical db");
+    let mut replaced = SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(clean_path))
+        .expect("replacing clean canonical output_db must succeed");
+    let stored = replaced
+        .query_readonly("SELECT name FROM functions ORDER BY addr")
+        .expect("query stored functions");
+    let stored_names: Vec<&str> = stored
+        .rows
+        .iter()
+        .filter_map(|row| row.get("name").and_then(serde_json::Value::as_str))
+        .collect();
+    assert_eq!(stored_names, vec!["main", "helper", "backdoor"]);
+
+    let cases: &[(&str, &str)] = &[
+        (
+            "unique_section_on_conflict_ignore",
+            "DROP TABLE functions;
+             CREATE TABLE functions (
+                 id       INTEGER PRIMARY KEY,
+                 name     TEXT NOT NULL,
+                 addr     INTEGER NOT NULL,
+                 addr_hex TEXT NOT NULL,
+                 size     INTEGER NOT NULL,
+                 section  TEXT NOT NULL,
+                 source   TEXT NOT NULL,
+                 UNIQUE (section) ON CONFLICT IGNORE
+             );
+             CREATE INDEX idx_functions_addr ON functions(addr);
+             CREATE INDEX idx_functions_name ON functions(name);",
+        ),
+        (
+            "altered_column_type",
+            "DROP TABLE functions;
+             CREATE TABLE functions (
+                 id       INTEGER PRIMARY KEY,
+                 name     TEXT NOT NULL,
+                 addr     TEXT NOT NULL,
+                 addr_hex TEXT NOT NULL,
+                 size     INTEGER NOT NULL,
+                 section  TEXT NOT NULL,
+                 source   TEXT NOT NULL
+             );
+             CREATE INDEX idx_functions_addr ON functions(addr);
+             CREATE INDEX idx_functions_name ON functions(name);",
+        ),
+        (
+            "column_level_unique_constraint",
+            "DROP TABLE functions;
+             CREATE TABLE functions (
+                 id       INTEGER PRIMARY KEY,
+                 name     TEXT NOT NULL UNIQUE,
+                 addr     INTEGER NOT NULL,
+                 addr_hex TEXT NOT NULL,
+                 size     INTEGER NOT NULL,
+                 section  TEXT NOT NULL,
+                 source   TEXT NOT NULL
+             );
+             CREATE INDEX idx_functions_addr ON functions(addr);
+             CREATE INDEX idx_functions_name ON functions(name);",
+        ),
+        (
+            "unique_index_on_functions_name",
+            "DROP INDEX idx_functions_name;
+             CREATE UNIQUE INDEX idx_functions_name ON functions(name);",
+        ),
+    ];
+
+    for (label, ddl) in cases {
+        let path = tmp.path().join(format!("planted_{label}.sqlite"));
+        SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(path.clone()))
+            .expect("create baseline db");
+        {
+            let raw = rusqlite::Connection::open(&path).expect("raw open");
+            raw.execute_batch(ddl).expect("plant non-canonical schema");
+        }
+        let before = std::fs::read(&path).expect("read before");
+
+        let err = SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(path.clone()))
+            .map(|_| ())
+            .expect_err(&format!(
+                "from_analysis (StrictOutput) must reject planted `{label}`"
+            ));
+        assert!(
+            matches!(
+                &err,
+                DisasmError::InvalidArgument(msg)
+                    if msg.contains("is not an analysis database of this tool:")
+            ),
+            "case `{label}` returned unexpected error: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read after refusal"),
+            before,
+            "refused `{label}` output_db must remain unmodified on disk"
+        );
+    }
+}
+
+#[test]
+fn from_analysis_rejects_planted_empty_schema_db_with_duplicate_freelist_page() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut analysis = analyze_binary_bytes(&build_synthetic_elf64_x86_64()).expect("analyze");
+    analysis.functions = vec![
+        AnalyzedFunction {
+            name: "main".to_owned(),
+            addr: 0x0040_1000,
+            size: 16,
+            section: ".text".to_owned(),
+            source: "symtab".to_owned(),
+        },
+        AnalyzedFunction {
+            name: "helper".to_owned(),
+            addr: 0x0040_1010,
+            size: 16,
+            section: ".text".to_owned(),
+            source: "symtab".to_owned(),
+        },
+        AnalyzedFunction {
+            name: "backdoor".to_owned(),
+            addr: 0x0040_1020,
+            size: 16,
+            section: ".text".to_owned(),
+            source: "symtab".to_owned(),
+        },
+    ];
+
+    // Control (CS-53): a brand-new output_db path and a clean 0-byte empty file both succeed.
+    let fresh_path = tmp.path().join("fresh.sqlite");
+    let mut fresh_db =
+        SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(fresh_path)).expect("fresh db");
+    let fresh_rows = fresh_db
+        .query_readonly("SELECT name FROM functions ORDER BY addr")
+        .expect("query fresh");
+    assert_eq!(fresh_rows.rows.len(), 3);
+
+    let zero_byte_path = tmp.path().join("empty_zero_bytes.sqlite");
+    std::fs::write(&zero_byte_path, []).expect("create 0-byte file");
+    let mut zero_db = SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(zero_byte_path))
+        .expect("0-byte empty file must succeed");
+    let zero_rows = zero_db
+        .query_readonly("SELECT name FROM functions ORDER BY addr")
+        .expect("query zero-byte db");
+    assert_eq!(zero_rows.rows.len(), 3);
+
+    // Attack: planted SQLite file with empty `sqlite_master` and `schema_version = 0`, whose
+    // freelist trunk lists the same leaf page twice so SQLite would hand it to two tables.
+    let planted_path = tmp.path().join("planted_empty_dup_freelist.sqlite");
+    let page_size: usize = {
+        let setup = rusqlite::Connection::open(&planted_path).expect("open setup");
+        setup
+            .execute_batch(
+                "CREATE TABLE tmp_pad(payload BLOB);
+                 INSERT INTO tmp_pad VALUES (zeroblob(3500));
+                 INSERT INTO tmp_pad VALUES (zeroblob(3500));
+                 INSERT INTO tmp_pad VALUES (zeroblob(3500));
+                 INSERT INTO tmp_pad VALUES (zeroblob(3500));
+                 DROP TABLE tmp_pad;",
+            )
+            .expect("create and drop padding table to populate freelist");
+        let ps: u32 = setup
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .expect("page_size");
+        usize::try_from(ps).expect("page_size fits usize")
+    };
+
+    let mut bytes = std::fs::read(&planted_path).expect("read planted bytes");
+    // Zero schema_version (40..44), user_version (60..64), and application_id (68..72) so the
+    // header looks identical to an unused database with an empty `sqlite_master`.
+    bytes[40..44].copy_from_slice(&0_u32.to_be_bytes());
+    bytes[60..64].copy_from_slice(&0_u32.to_be_bytes());
+    bytes[68..72].copy_from_slice(&0_u32.to_be_bytes());
+
+    let trunk_page = u32::from_be_bytes(bytes[32..36].try_into().expect("trunk page bytes"));
+    assert!(trunk_page > 0, "expected non-zero freelist trunk page");
+    let trunk_off = usize::try_from(trunk_page - 1).expect("trunk fits usize") * page_size;
+    let leaf_count = u32::from_be_bytes(
+        bytes[trunk_off + 4..trunk_off + 8]
+            .try_into()
+            .expect("leaf count bytes"),
+    );
+    assert!(leaf_count >= 2, "expected at least two freelist leaf pages");
+    // Duplicate the first freelist leaf page number into the second slot.
+    let dup_page = [
+        bytes[trunk_off + 8],
+        bytes[trunk_off + 9],
+        bytes[trunk_off + 10],
+        bytes[trunk_off + 11],
+    ];
+    bytes[trunk_off + 12..trunk_off + 16].copy_from_slice(&dup_page);
+    std::fs::write(&planted_path, &bytes).expect("write tampered empty-schema db");
+
+    let err = SqlAnalysisDb::from_analysis("sample.elf", &analysis, Some(planted_path.clone()))
+        .map(|_| ())
+        .expect_err("from_analysis must reject empty-schema DB with duplicate freelist page");
+    assert!(
+        matches!(
+            &err,
+            DisasmError::InvalidArgument(msg)
+                if msg.contains("is not an analysis database of this tool:")
+                    && msg.contains("SQLite page integrity verification")
+        ),
+        "expected SQLite page integrity rejection, got {err:?}"
+    );
+    assert_eq!(
+        std::fs::read(&planted_path).expect("read planted after refusal"),
+        bytes,
+        "refused planted empty-schema db must remain unmodified on disk"
+    );
 }

@@ -60,7 +60,11 @@ impl DisasmTool {
         let target_id = format!("native-{seq}");
 
         let (mut target_info, sql_db) = if bytes.starts_with(b"SQLite format 3\0") {
-            let db = SqlAnalysisDb::from_existing_sqlite_db(&resolved_input, resolved_output_db)?;
+            let db = SqlAnalysisDb::from_existing_sqlite_db_guarded(
+                &resolved_input,
+                resolved_output_db,
+                query_guard,
+            )?;
             let db_path_str = db
                 .output_db_path()
                 .map(|path| path.to_string_lossy().into_owned());
@@ -86,7 +90,12 @@ impl DisasmTool {
         } else {
             let analysis = analyze_binary_bytes(&bytes)?;
             let input_display = resolved_input.to_string_lossy().into_owned();
-            let db = SqlAnalysisDb::from_analysis(&input_display, &analysis, resolved_output_db)?;
+            let db = SqlAnalysisDb::from_analysis_guarded(
+                &input_display,
+                &analysis,
+                resolved_output_db,
+                query_guard,
+            )?;
             let db_path_str = db
                 .output_db_path()
                 .map(|path| path.to_string_lossy().into_owned());
@@ -501,7 +510,7 @@ impl DisasmTool {
                         Some(path) => path.to_path_buf(),
                         None => self.free_save_path(target_id)?,
                     };
-                    let saved = entry.db.save(&path)?;
+                    let saved = entry.db.save_guarded(&path, query_guard)?;
                     entry.info.database_path = Some(saved.to_string_lossy().into_owned());
                     saved
                 };

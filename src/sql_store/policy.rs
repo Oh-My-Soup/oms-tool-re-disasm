@@ -2,7 +2,12 @@
 
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
-use crate::types::{DisasmError, SqlAccessKind};
+use crate::{
+    sql_store::schema::{
+        canonical_analysis_table, is_core_analysis_table, is_schema_index_name, schema_index_spec,
+    },
+    types::{DisasmError, SqlAccessKind},
+};
 
 /// SQLite functions forbidden inside the authorizer callback.
 const DENIED_SQL_FUNCTIONS: &[&str] = &[
@@ -47,6 +52,9 @@ enum SqlToken {
     StringLit,
     Semicolon,
     Dot,
+    LParen,
+    RParen,
+    Comma,
     Other,
 }
 
@@ -194,6 +202,24 @@ fn tokenize_sql(sql: &str) -> Result<Vec<SqlToken>, DisasmError> {
 
         if byte == b'.' {
             tokens.push(SqlToken::Dot);
+            i += 1;
+            continue;
+        }
+
+        if byte == b'(' {
+            tokens.push(SqlToken::LParen);
+            i += 1;
+            continue;
+        }
+
+        if byte == b')' {
+            tokens.push(SqlToken::RParen);
+            i += 1;
+            continue;
+        }
+
+        if byte == b',' {
+            tokens.push(SqlToken::Comma);
             i += 1;
             continue;
         }
@@ -430,10 +456,188 @@ fn reject_nested_dml(tokens: &[SqlToken], start: usize) -> Result<(), DisasmErro
     Ok(())
 }
 
+/// Forbidden DDL keywords inside an analysis table's stored `CREATE TABLE` statement.
+const FORBIDDEN_TABLE_DDL_KEYWORDS: &[&str] = &[
+    "VIRTUAL",
+    "GENERATED",
+    "STORED",
+    "AS",
+    "FOREIGN",
+    "REFERENCES",
+    "CHECK",
+    "COLLATE",
+    "TEMP",
+    "TEMPORARY",
+    "TRIGGER",
+    "VIEW",
+];
+
+/// Forbidden DDL keywords inside an analysis index's stored `CREATE INDEX` statement.
+const FORBIDDEN_INDEX_DDL_KEYWORDS: &[&str] = &[
+    "WHERE",
+    "COLLATE",
+    "VIRTUAL",
+    "TEMP",
+    "TEMPORARY",
+    "TRIGGER",
+    "VIEW",
+];
+
+/// Scope of an internal SQLite maintenance operation protected by [`authorize_internal_action`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InternalSqlPolicy {
+    /// Only schema completion (`CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`).
+    SchemaInit,
+    /// Schema completion plus `DELETE`/`INSERT` on the 7 core analysis tables.
+    SchemaInitAndPopulate,
+    /// `VACUUM INTO ?1` persisting an in-memory analysis DB to a new file.
+    VacuumInto,
+}
+
+fn is_plain_create_table_tokens(tokens: &[SqlToken], expected_table: &str) -> bool {
+    let Some(SqlToken::Word(first)) = tokens.first() else {
+        return false;
+    };
+    let Some(SqlToken::Word(second)) = tokens.get(1) else {
+        return false;
+    };
+    let Some(table_ident) = tokens.get(2).and_then(token_ident_str) else {
+        return false;
+    };
+    if !first.eq_ignore_ascii_case("CREATE")
+        || !second.eq_ignore_ascii_case("TABLE")
+        || !table_ident.eq_ignore_ascii_case(expected_table)
+        || !matches!(tokens.get(3), Some(SqlToken::LParen))
+    {
+        return false;
+    }
+    for tok in tokens {
+        if matches!(tok, SqlToken::Semicolon) {
+            return false;
+        }
+        if let SqlToken::Word(word) = tok {
+            if FORBIDDEN_TABLE_DDL_KEYWORDS
+                .iter()
+                .any(|forbidden| forbidden.eq_ignore_ascii_case(word))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Validate that a `sqlite_master.sql` table definition is a plain `CREATE TABLE <expected_table>`
+/// statement without virtual tables, generated columns, foreign keys, or `CHECK` constraints.
+pub(super) fn is_plain_create_table_ddl(sql: &str, expected_table: &str) -> bool {
+    let Ok(tokens) = tokenize_sql(sql) else {
+        return false;
+    };
+    is_plain_create_table_tokens(&tokens, expected_table)
+}
+
+/// Validate that a `sqlite_master.sql` definition for `sqlite_sequence` is strictly a plain
+/// `CREATE TABLE sqlite_sequence(name, seq)` declaration without constraints, defaults,
+/// generated columns, virtual table clauses, or extra columns.
+pub(super) fn is_plain_sqlite_sequence_ddl(sql: &str) -> bool {
+    let Ok(tokens) = tokenize_sql(sql) else {
+        return false;
+    };
+    if !is_plain_create_table_tokens(&tokens, "sqlite_sequence") {
+        return false;
+    }
+    matches!(
+        tokens.as_slice(),
+        [
+            SqlToken::Word(_),
+            SqlToken::Word(_),
+            SqlToken::Word(_) | SqlToken::Ident(_),
+            SqlToken::LParen,
+            col_name,
+            SqlToken::Comma,
+            col_seq,
+            SqlToken::RParen,
+        ] if token_ident_str(col_name).is_some_and(|col| col.eq_ignore_ascii_case("name"))
+            && token_ident_str(col_seq).is_some_and(|col| col.eq_ignore_ascii_case("seq"))
+    )
+}
+
+/// Validate that a `sqlite_master.sql` index definition is a plain non-partial `CREATE INDEX`
+/// without `WHERE` predicates, collations, or expressions.
+pub(super) fn is_plain_create_index_ddl(
+    sql: &str,
+    expected_index: &str,
+    expected_table: &str,
+) -> bool {
+    let Ok(tokens) = tokenize_sql(sql) else {
+        return false;
+    };
+    let Some(SqlToken::Word(first)) = tokens.first() else {
+        return false;
+    };
+    if !first.eq_ignore_ascii_case("CREATE") {
+        return false;
+    }
+    for tok in &tokens {
+        if matches!(tok, SqlToken::Semicolon) {
+            return false;
+        }
+        if let SqlToken::Word(word) = tok {
+            if FORBIDDEN_INDEX_DDL_KEYWORDS
+                .iter()
+                .any(|forbidden| forbidden.eq_ignore_ascii_case(word))
+            {
+                return false;
+            }
+        }
+    }
+
+    let mut idx = 1usize;
+    if matches!(tokens.get(idx), Some(SqlToken::Word(word)) if word.eq_ignore_ascii_case("UNIQUE"))
+    {
+        idx += 1;
+    }
+    let Some(SqlToken::Word(index_kw)) = tokens.get(idx) else {
+        return false;
+    };
+    let Some(index_ident) = tokens.get(idx + 1).and_then(token_ident_str) else {
+        return false;
+    };
+    let Some(SqlToken::Word(on_kw)) = tokens.get(idx + 2) else {
+        return false;
+    };
+    let Some(table_ident) = tokens.get(idx + 3).and_then(token_ident_str) else {
+        return false;
+    };
+    index_kw.eq_ignore_ascii_case("INDEX")
+        && index_ident.eq_ignore_ascii_case(expected_index)
+        && on_kw.eq_ignore_ascii_case("ON")
+        && table_ident.eq_ignore_ascii_case(expected_table)
+}
+
+fn is_sqlite_schema_table(name: &str) -> bool {
+    name.eq_ignore_ascii_case("sqlite_master") || name.eq_ignore_ascii_case("sqlite_schema")
+}
+
+fn is_sqlite_catalog_table(name: &str) -> bool {
+    is_sqlite_schema_table(name) || name.eq_ignore_ascii_case("sqlite_sequence")
+}
+
+fn is_vacuum_db_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("vacuum_db")
+        || name.strip_prefix("vacuum_").is_some_and(|hex_suffix| {
+            hex_suffix.len() == 16 && hex_suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
 pub(super) fn authorize_sqlite_action(
     ctx: AuthContext<'_>,
     allow_annotation_write: bool,
 ) -> Authorization {
+    // Triggers and views are both disabled at the SQLite connection level via
+    // `SQLITE_DBCONFIG_ENABLE_TRIGGER = false` and `SQLITE_DBCONFIG_ENABLE_VIEW = false`, so
+    // `ctx.accessor` on user statements reflects legitimate `WITH` CTE names and must not be
+    // rejected as a trigger.
     let is_main_db = ctx
         .database_name
         .is_none_or(|db| db.eq_ignore_ascii_case("main"));
@@ -460,10 +664,7 @@ pub(super) fn authorize_sqlite_action(
         AuthAction::Insert { table_name }
         | AuthAction::Update { table_name, .. }
         | AuthAction::Delete { table_name } => {
-            // Strictly deny writes unless this is an explicit top-level AnnotationWrite
-            // (ctx.accessor.is_none() blocks all pre-planted SQLite triggers!) targeting
-            // an explicitly writable annotation table in `main`.
-            if !allow_annotation_write || ctx.accessor.is_some() || !is_main_db {
+            if !allow_annotation_write || !is_main_db {
                 return Authorization::Deny;
             }
             if WRITABLE_ANNOTATION_TABLES
@@ -476,5 +677,154 @@ pub(super) fn authorize_sqlite_action(
             }
         }
         _ => Authorization::Deny,
+    }
+}
+
+pub(super) fn authorize_internal_action(
+    ctx: AuthContext<'_>,
+    policy: InternalSqlPolicy,
+) -> Authorization {
+    // Never allow any trigger or view to execute during internal schema init, population, or save.
+    if ctx.accessor.is_some() {
+        return Authorization::Deny;
+    }
+
+    match policy {
+        InternalSqlPolicy::SchemaInit | InternalSqlPolicy::SchemaInitAndPopulate => {
+            let is_main_db = ctx
+                .database_name
+                .is_none_or(|db| db.eq_ignore_ascii_case("main"));
+            if !is_main_db {
+                return Authorization::Deny;
+            }
+            let allow_core_dml = matches!(policy, InternalSqlPolicy::SchemaInitAndPopulate);
+            match ctx.action {
+                AuthAction::Transaction { .. } | AuthAction::Select => Authorization::Allow,
+                AuthAction::CreateTable { table_name } => {
+                    if canonical_analysis_table(table_name).is_some()
+                        || table_name.eq_ignore_ascii_case("sqlite_sequence")
+                    {
+                        Authorization::Allow
+                    } else {
+                        Authorization::Deny
+                    }
+                }
+                AuthAction::CreateIndex {
+                    index_name,
+                    table_name,
+                } => {
+                    if schema_index_spec(index_name, table_name).is_some()
+                        || (index_name.starts_with("sqlite_autoindex_")
+                            && canonical_analysis_table(table_name).is_some())
+                    {
+                        Authorization::Allow
+                    } else {
+                        Authorization::Deny
+                    }
+                }
+                AuthAction::Reindex { index_name } => {
+                    if is_schema_index_name(index_name) {
+                        Authorization::Allow
+                    } else {
+                        Authorization::Deny
+                    }
+                }
+                AuthAction::Read { table_name, .. } => {
+                    if is_sqlite_catalog_table(table_name)
+                        || canonical_analysis_table(table_name).is_some()
+                    {
+                        Authorization::Allow
+                    } else {
+                        Authorization::Deny
+                    }
+                }
+                AuthAction::Insert { table_name } | AuthAction::Delete { table_name } => {
+                    if is_sqlite_schema_table(table_name)
+                        || (allow_core_dml && is_core_analysis_table(table_name))
+                    {
+                        Authorization::Allow
+                    } else {
+                        Authorization::Deny
+                    }
+                }
+                AuthAction::Update { table_name, .. } => {
+                    if is_sqlite_schema_table(table_name) {
+                        Authorization::Allow
+                    } else {
+                        Authorization::Deny
+                    }
+                }
+                // Neither init_schema nor populate_from_analysis calls SQL functions, so denying
+                // AuthAction::Function also blocks functions hidden in CHECK/DEFAULT/expression indexes.
+                _ => Authorization::Deny,
+            }
+        }
+        InternalSqlPolicy::VacuumInto => {
+            let is_vacuum_scope = ctx
+                .database_name
+                .is_none_or(|db| db.eq_ignore_ascii_case("main") || is_vacuum_db_name(db));
+            if !is_vacuum_scope {
+                return Authorization::Deny;
+            }
+            match ctx.action {
+                AuthAction::Transaction { .. }
+                | AuthAction::Select
+                | AuthAction::Read { .. }
+                | AuthAction::Attach { .. } => Authorization::Allow,
+                AuthAction::Unknown { code, .. } if code == rusqlite::ffi::SQLITE_ATTACH => {
+                    Authorization::Allow
+                }
+                AuthAction::Detach { database_name } => {
+                    if is_vacuum_db_name(database_name) {
+                        Authorization::Allow
+                    } else {
+                        Authorization::Deny
+                    }
+                }
+                AuthAction::Function { function_name } => {
+                    if DENIED_SQL_FUNCTIONS
+                        .iter()
+                        .any(|denied| denied.eq_ignore_ascii_case(function_name))
+                    {
+                        Authorization::Deny
+                    } else {
+                        Authorization::Allow
+                    }
+                }
+                AuthAction::CreateTable { table_name }
+                | AuthAction::Insert { table_name }
+                | AuthAction::Update { table_name, .. }
+                | AuthAction::Delete { table_name } => {
+                    if is_sqlite_catalog_table(table_name)
+                        || canonical_analysis_table(table_name).is_some()
+                    {
+                        Authorization::Allow
+                    } else {
+                        Authorization::Deny
+                    }
+                }
+                AuthAction::CreateIndex {
+                    index_name,
+                    table_name,
+                } => {
+                    if schema_index_spec(index_name, table_name).is_some()
+                        || (index_name.starts_with("sqlite_autoindex_")
+                            && canonical_analysis_table(table_name).is_some())
+                    {
+                        Authorization::Allow
+                    } else {
+                        Authorization::Deny
+                    }
+                }
+                AuthAction::Reindex { index_name } => {
+                    if is_schema_index_name(index_name) {
+                        Authorization::Allow
+                    } else {
+                        Authorization::Deny
+                    }
+                }
+                _ => Authorization::Deny,
+            }
+        }
     }
 }
