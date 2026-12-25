@@ -441,12 +441,17 @@ fn validate_strict_output_schema(conn: &Connection) -> Result<SchemaVerdict, rus
             };
             return Ok(SchemaVerdict::Rejected(reason));
         }
-        if row.obj_type == "table" {
-            if let Some(canonical_table) = canonical_analysis_table(&row.name) {
-                if is_core_analysis_table(canonical_table) {
-                    core_tables_found.insert(canonical_table);
-                }
-            }
+
+        if row.obj_type != "table" {
+            continue;
+        }
+
+        let Some(canonical_table) = canonical_analysis_table(&row.name) else {
+            continue;
+        };
+
+        if is_core_analysis_table(canonical_table) {
+            core_tables_found.insert(canonical_table);
         }
     }
 
@@ -468,6 +473,83 @@ pub(super) fn validate_schema(
     }
 }
 
+/// What the schema rows of an existing analysis database contain.
+#[derive(Default)]
+struct SchemaScan {
+    core_tables: BTreeSet<&'static str>,
+    tables: Vec<&'static str>,
+    explicit_indexes: Vec<String>,
+    /// Reported only after the whole scan, because missing tables take precedence.
+    /// The last unsafe row decides the reason.
+    unsafe_reason: Option<&'static str>,
+}
+
+impl SchemaScan {
+    /// Records a table row. A rejection ends the scan at once, while an unknown table only sets
+    /// `unsafe_reason`.
+    fn record_table(&mut self, name: &str, tbl_name: &str, sql: Option<&str>) -> SchemaVerdict {
+        let is_sqlite_sequence = name.eq_ignore_ascii_case(SQLITE_SEQUENCE_TABLE);
+        let canonical = if is_sqlite_sequence {
+            Some(SQLITE_SEQUENCE_TABLE)
+        } else {
+            canonical_analysis_table(name)
+        };
+        let Some(canonical) = canonical else {
+            self.unsafe_reason = Some(UNSAFE_SCHEMA_REASON);
+            return SchemaVerdict::Accepted;
+        };
+
+        if !tbl_name.eq_ignore_ascii_case(canonical) {
+            return SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON);
+        }
+
+        let Some(ddl) = sql else {
+            return SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON);
+        };
+        let valid_ddl = if is_sqlite_sequence {
+            is_plain_sqlite_sequence_ddl(ddl)
+        } else {
+            is_plain_create_table_ddl(ddl, canonical)
+        };
+        if !valid_ddl {
+            return SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON);
+        }
+
+        if self.tables.contains(&canonical) {
+            return SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON);
+        }
+        self.tables.push(canonical);
+
+        if is_core_analysis_table(canonical) {
+            self.core_tables.insert(canonical);
+        }
+
+        SchemaVerdict::Accepted
+    }
+
+    /// Records an index row. An unsafe index only sets `unsafe_reason`.
+    fn record_index(&mut self, name: String, tbl_name: &str, sql: Option<&str>) {
+        if canonical_analysis_table(tbl_name).is_none() {
+            self.unsafe_reason = Some(UNSAFE_SCHEMA_REASON);
+            return;
+        }
+
+        let Some(ddl) = sql else {
+            if !name.starts_with("sqlite_autoindex_") {
+                self.unsafe_reason = Some(UNSAFE_SCHEMA_REASON);
+            }
+            return;
+        };
+
+        if !is_plain_create_index_ddl(ddl, &name, tbl_name) {
+            self.unsafe_reason = Some(UNSAFE_SCHEMA_REASON);
+            return;
+        }
+
+        self.explicit_indexes.push(name);
+    }
+}
+
 fn validate_existing_analysis_schema(
     conn: &Connection,
     inspect_pragmas: bool,
@@ -476,10 +558,7 @@ fn validate_existing_analysis_schema(
     let mut rows = stmt.query([])?;
 
     let mut row_count: usize = 0;
-    let mut core_tables_found = BTreeSet::new();
-    let mut present_tables: Vec<&'static str> = Vec::new();
-    let mut explicit_indexes: Vec<String> = Vec::new();
-    let mut unsafe_reason: Option<&'static str> = None;
+    let mut scan = SchemaScan::default();
 
     while let Some(row) = rows.next()? {
         row_count = row_count.saturating_add(1);
@@ -494,83 +573,41 @@ fn validate_existing_analysis_schema(
 
         match obj_type.as_str() {
             "table" => {
-                let is_sqlite_sequence = name.eq_ignore_ascii_case(SQLITE_SEQUENCE_TABLE);
-                let canonical = if is_sqlite_sequence {
-                    SQLITE_SEQUENCE_TABLE
-                } else if let Some(canonical) = canonical_analysis_table(&name) {
-                    canonical
-                } else {
-                    unsafe_reason = Some(UNSAFE_SCHEMA_REASON);
-                    continue;
-                };
-                if !tbl_name.eq_ignore_ascii_case(canonical) {
-                    return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
-                }
-                let Some(ddl) = sql.as_deref() else {
-                    return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
-                };
-                let valid_ddl = if is_sqlite_sequence {
-                    is_plain_sqlite_sequence_ddl(ddl)
-                } else {
-                    is_plain_create_table_ddl(ddl, canonical)
-                };
-                if !valid_ddl {
-                    return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
-                }
-                if present_tables.contains(&canonical) {
-                    return Ok(SchemaVerdict::Rejected(UNSAFE_SCHEMA_REASON));
-                }
-                present_tables.push(canonical);
-                if is_core_analysis_table(canonical) {
-                    core_tables_found.insert(canonical);
+                let verdict = scan.record_table(&name, &tbl_name, sql.as_deref());
+                if verdict != SchemaVerdict::Accepted {
+                    return Ok(verdict);
                 }
             }
-            "index" => {
-                let Some(ddl) = sql.as_deref() else {
-                    if !name.starts_with("sqlite_autoindex_")
-                        || canonical_analysis_table(&tbl_name).is_none()
-                    {
-                        unsafe_reason = Some(UNSAFE_SCHEMA_REASON);
-                    }
-                    continue;
-                };
-                if canonical_analysis_table(&tbl_name).is_none()
-                    || !is_plain_create_index_ddl(ddl, &name, &tbl_name)
-                {
-                    unsafe_reason = Some(UNSAFE_SCHEMA_REASON);
-                    continue;
-                }
-                explicit_indexes.push(name);
-            }
+            "index" => scan.record_index(name, &tbl_name, sql.as_deref()),
             // Existing analysis databases may contain user triggers; opened connections disable
             // trigger execution via `SQLITE_DBCONFIG_ENABLE_TRIGGER = false`.
             "trigger" => {}
             "view" => {
-                unsafe_reason = Some("it contains views");
+                scan.unsafe_reason = Some("it contains views");
             }
             _ => {
-                unsafe_reason = Some(UNSAFE_SCHEMA_REASON);
+                scan.unsafe_reason = Some(UNSAFE_SCHEMA_REASON);
             }
         }
     }
     drop(rows);
     drop(stmt);
 
-    if core_tables_found.len() != CORE_ANALYSIS_TABLES.len() {
+    if scan.core_tables.len() != CORE_ANALYSIS_TABLES.len() {
         return Ok(SchemaVerdict::Rejected(TABLES_ARE_MISSING));
     }
-    if let Some(reason) = unsafe_reason {
+    if let Some(reason) = scan.unsafe_reason {
         return Ok(SchemaVerdict::Rejected(reason));
     }
 
     if inspect_pragmas {
-        for table_name in &present_tables {
+        for table_name in &scan.tables {
             let verdict = validate_table_pragmas(conn, table_name)?;
             if !matches!(verdict, SchemaVerdict::Accepted) {
                 return Ok(verdict);
             }
         }
-        for index_name in &explicit_indexes {
+        for index_name in &scan.explicit_indexes {
             let verdict = validate_index_pragmas(conn, index_name)?;
             if !matches!(verdict, SchemaVerdict::Accepted) {
                 return Ok(verdict);
