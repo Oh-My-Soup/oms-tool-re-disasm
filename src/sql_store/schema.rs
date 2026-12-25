@@ -19,6 +19,7 @@ const SQLITE_SEQUENCE_TABLE: &str = "sqlite_sequence";
 
 const TABLES_ARE_MISSING: &str = "its tables are missing";
 const UNSAFE_SCHEMA_REASON: &str = "it contains unexpected or unsafe schema objects";
+const CORRUPT_DATABASE_REASON: &str = "it failed SQLite page integrity verification";
 
 /// How strictly an existing SQLite database's `sqlite_master` schema is validated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +108,11 @@ pub(super) fn is_schema_index_name(index_name: &str) -> bool {
 }
 
 /// Add the tables and indexes that are missing. If none is, this only reads.
+///
+/// NOTE: `SchemaMode::StrictOutput` compares an existing `output_db`'s `sqlite_master.sql` text
+/// byte-for-byte against an in-memory database initialized by this function. Do not reformat or
+/// re-indent these `CREATE` statements without accounting for existing analysis databases written
+/// by previous versions, or those files will be rejected as non-analysis databases.
 pub(super) fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(
         "
@@ -364,7 +370,24 @@ pub(super) fn classify_database(
     if may_be_unused && is_unused(conn)? {
         return Ok(SchemaVerdict::Accepted);
     }
-    validate_schema(conn, mode, true)
+    let verdict = validate_schema(conn, mode, true)?;
+    if verdict == SchemaVerdict::Accepted && mode == SchemaMode::StrictOutput {
+        return check_page_integrity(conn);
+    }
+    Ok(verdict)
+}
+
+fn check_page_integrity(conn: &Connection) -> Result<SchemaVerdict, rusqlite::Error> {
+    let mut stmt = conn.prepare("PRAGMA quick_check(1)")?;
+    let mut rows = stmt.query([])?;
+    let Some(row) = rows.next()? else {
+        return Ok(SchemaVerdict::Rejected(CORRUPT_DATABASE_REASON));
+    };
+    let status: String = row.get(0)?;
+    if !status.eq_ignore_ascii_case("ok") || rows.next()?.is_some() {
+        return Ok(SchemaVerdict::Rejected(CORRUPT_DATABASE_REASON));
+    }
+    Ok(SchemaVerdict::Accepted)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -845,5 +868,97 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn strict_output_rejects_planted_freelist_overlap_and_swapped_rootpage() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Control: a clean analysis database passes strict output classification.
+        let clean_path = tmp.path().join("clean_output.sqlite");
+        {
+            let setup = Connection::open(&clean_path).expect("open clean");
+            init_schema(&setup).expect("init clean schema");
+        }
+        let clean = Connection::open(&clean_path).expect("reopen clean");
+        assert_eq!(
+            classify_database(&clean, false, SchemaMode::StrictOutput).expect("classify clean"),
+            SchemaVerdict::Accepted
+        );
+        drop(clean);
+
+        // 1. Swapped `rootpage` pointing `idx_functions_name` at `idx_symbols_name`.
+        let swapped_path = tmp.path().join("swapped_rootpage.sqlite");
+        {
+            let setup = Connection::open(&swapped_path).expect("open swapped");
+            init_schema(&setup).expect("init swapped schema");
+            setup
+                .execute_batch(
+                    "PRAGMA writable_schema = ON;
+                     UPDATE sqlite_master
+                     SET rootpage = (SELECT rootpage FROM sqlite_master WHERE name = 'idx_symbols_name')
+                     WHERE name = 'idx_functions_name';
+                     PRAGMA writable_schema = OFF;",
+                )
+                .expect("swap rootpage");
+        }
+        let swapped = Connection::open(&swapped_path).expect("reopen swapped");
+        assert_eq!(
+            classify_database(&swapped, false, SchemaMode::StrictOutput)
+                .expect("classify swapped rootpage"),
+            SchemaVerdict::Rejected(CORRUPT_DATABASE_REASON),
+            "swapped rootpage must be rejected by StrictOutput quick_check"
+        );
+        drop(swapped);
+
+        // 2. Freelist containing the active `functions` table rootpage.
+        let freelist_path = tmp.path().join("freelist_overlap.sqlite");
+        let (func_rootpage, page_size): (u32, usize) = {
+            let setup = Connection::open(&freelist_path).expect("open freelist");
+            init_schema(&setup).expect("init freelist schema");
+            // Create and drop a temporary table large enough to leave a freelist trunk + leaf.
+            setup
+                .execute_batch(
+                    "CREATE TABLE tmp_freelist_pad(payload BLOB);
+                     INSERT INTO tmp_freelist_pad VALUES (zeroblob(4000));
+                     INSERT INTO tmp_freelist_pad VALUES (zeroblob(4000));
+                     DROP TABLE tmp_freelist_pad;",
+                )
+                .expect("populate freelist");
+            let rootpage: u32 = setup
+                .query_row(
+                    "SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = 'functions'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("functions rootpage");
+            let page_size: u32 = setup
+                .query_row("PRAGMA page_size", [], |row| row.get(0))
+                .expect("page_size");
+            (
+                rootpage,
+                usize::try_from(page_size).expect("page_size fits usize"),
+            )
+        };
+        let mut bytes = std::fs::read(&freelist_path).expect("read freelist db bytes");
+        let trunk_page = u32::from_be_bytes(bytes[32..36].try_into().expect("trunk bytes"));
+        assert!(trunk_page > 0, "expected a freelist trunk page");
+        let trunk_off = usize::try_from(trunk_page - 1).expect("trunk page fits usize") * page_size;
+        let leaf_count = u32::from_be_bytes(
+            bytes[trunk_off + 4..trunk_off + 8]
+                .try_into()
+                .expect("leaf count bytes"),
+        );
+        assert!(leaf_count >= 1, "expected at least one freelist leaf entry");
+        bytes[trunk_off + 8..trunk_off + 12].copy_from_slice(&func_rootpage.to_be_bytes());
+        std::fs::write(&freelist_path, &bytes).expect("write tampered freelist db");
+
+        let freelist = Connection::open(&freelist_path).expect("reopen freelist db");
+        assert_eq!(
+            classify_database(&freelist, false, SchemaMode::StrictOutput)
+                .expect("classify freelist overlap"),
+            SchemaVerdict::Rejected(CORRUPT_DATABASE_REASON),
+            "freelist overlapping active functions table must be rejected by StrictOutput quick_check"
+        );
     }
 }
